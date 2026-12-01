@@ -120,6 +120,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 @property (nonatomic, copy) NSString *nowPlayingTitle;
 @property BOOL playing;
 @property BOOL wasPlayingBeforeInterruption;
+@property BOOL audioInterrupted;
 @property float currentSpeed;
 @property float outputVolume;
 @property BOOL eightDEnabled;
@@ -154,7 +155,6 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
         [_engine connect:_player to:_timePitch format:nil]; [_engine connect:_timePitch to:_eq format:nil]; [_engine connect:_eq to:_reverb format:nil]; [_engine connect:_reverb to:_engine.mainMixerNode format:nil]; _engine.mainMixerNode.outputVolume=_outputVolume;
         AVAudioSession *s=AVAudioSession.sharedInstance;
         [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:nil];
-        [s setActive:YES error:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(interruption:) name:AVAudioSessionInterruptionNotification object:s];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(routeChanged:) name:AVAudioSessionRouteChangeNotification object:s];
         MPRemoteCommandCenter *cc=MPRemoteCommandCenter.sharedCommandCenter;
@@ -192,7 +192,6 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     self.file=[[AVAudioFile alloc] initForReading:url error:error]; if(!self.file) return NO;
     self.duration=(double)self.file.length/self.file.processingFormat.sampleRate; self.position=0; self.playStartedAt=0;
     [self scheduleFromPosition];
-    if(!self.engine.running && ![self.engine startAndReturnError:error]) return NO;
     [self updateNowPlaying]; return YES;
 }
 - (NSTimeInterval)currentTime {
@@ -200,17 +199,27 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     if(self.playing && self.playStartedAt>0) p+=(NSDate.timeIntervalSinceReferenceDate-self.playStartedAt)*MAX(.01f,self.currentSpeed);
     return MAX(0,MIN(self.duration,p));
 }
+- (BOOL)startPlayback {
+    if(!self.file || self.audioInterrupted) return NO;
+    NSError *error=nil;
+    if(![AVAudioSession.sharedInstance setActive:YES error:&error]) return NO;
+    if(!self.engine.running && ![self.engine startAndReturnError:&error]){
+        [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil]; return NO;
+    }
+    if(self.position>=self.duration-.01) self.position=0;
+    [self scheduleFromPosition];
+    [self.player play]; self.playing=YES; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate; return YES;
+}
 - (void)playPause {
     if(!self.file)return;
-    if(self.playing){ self.position=[self currentTime]; [self.player pause]; self.playing=NO; self.playStartedAt=0; }
-    else {
-        if(self.position>=self.duration-.01){ self.position=0; [self scheduleFromPosition]; }
-        [AVAudioSession.sharedInstance setActive:YES error:nil]; if(!self.engine.running)[self.engine startAndReturnError:nil];
-        [self.player play]; self.playing=YES; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate;
-    }
+    if(self.audioInterrupted){ self.wasPlayingBeforeInterruption=NO; return; }
+    if(self.playing){
+        self.position=[self currentTime]; self.scheduleGeneration+=1; [self.player stop]; [self.engine pause]; self.playing=NO; self.playStartedAt=0;
+        [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    }else [self startPlayback];
     [self updateNowPlaying]; [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
-- (void)stop { self.scheduleGeneration+=1; if(self.player){[self.player stop];self.playing=NO;} self.position=0; self.playStartedAt=0; [self updateNowPlaying]; }
+- (void)stop { self.wasPlayingBeforeInterruption=NO; self.scheduleGeneration+=1; if(self.player){[self.player stop];self.playing=NO;} self.position=0; self.playStartedAt=0; [self updateNowPlaying]; }
 - (void)unload {
     self.nowPlayingTitle=nil;
     self.wasPlayingBeforeInterruption=NO;
@@ -218,6 +227,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     self.file=nil;
     self.url=nil;
     self.duration=0;
+    [self.engine pause]; [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     [self setEightDEnabled:NO period:self.eightDPeriod];
     [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
@@ -244,7 +254,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     if(!self.file)return; BOOL resume=self.playing;
     self.position=MAX(0,MIN(self.duration,seconds)); self.playing=NO; self.playStartedAt=0;
     [self scheduleFromPosition];
-    if(resume && self.position<self.duration){ [AVAudioSession.sharedInstance setActive:YES error:nil]; if(!self.engine.running)[self.engine startAndReturnError:nil]; [self.player play]; self.playing=YES; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate; }
+    if(resume && self.position<self.duration) [self startPlayback];
     [self updateNowPlaying]; [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
 - (void)updateNowPlaying {
@@ -268,10 +278,25 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 - (MPRemoteCommandHandlerStatus)remotePrevious:(MPRemoteCommandEvent*)e { if(!self.file) return MPRemoteCommandHandlerStatusNoSuchContent; dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:SRPreviousTrackNotification object:self]; }); return MPRemoteCommandHandlerStatusSuccess; }
 - (void)interruption:(NSNotification*)n {
     NSNumber *t=n.userInfo[AVAudioSessionInterruptionTypeKey];
-    if(t.integerValue==AVAudioSessionInterruptionTypeBegan){ self.wasPlayingBeforeInterruption=self.playing; if(self.playing){self.position=[self currentTime];[self.player pause];self.playing=NO;self.playStartedAt=0;} [self updateNowPlaying]; }
-    else { [AVAudioSession.sharedInstance setActive:YES error:nil]; if(!self.engine.running)[self.engine startAndReturnError:nil]; NSNumber *opts=n.userInfo[AVAudioSessionInterruptionOptionKey]; if(self.wasPlayingBeforeInterruption && (opts.unsignedIntegerValue&AVAudioSessionInterruptionOptionShouldResume)){[self.player play];self.playing=YES;self.playStartedAt=NSDate.timeIntervalSinceReferenceDate;} self.wasPlayingBeforeInterruption=NO; [self updateNowPlaying]; [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self]; }
+    if(t.integerValue==AVAudioSessionInterruptionTypeBegan){
+        if(!self.audioInterrupted){
+            self.wasPlayingBeforeInterruption=self.playing;
+            self.audioInterrupted=YES;
+            self.position=[self currentTime]; self.scheduleGeneration+=1; self.playing=NO; self.playStartedAt=0;
+            [self.player stop]; [self.engine pause];
+        }
+    }else{
+        BOOL resume=self.audioInterrupted && self.wasPlayingBeforeInterruption && ([n.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue]&AVAudioSessionInterruptionOptionShouldResume);
+        self.audioInterrupted=NO; self.wasPlayingBeforeInterruption=NO;
+        if(resume) [self startPlayback];
+    }
+    [self updateNowPlaying]; [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
-- (void)routeChanged:(NSNotification*)n { [AVAudioSession.sharedInstance setActive:YES error:nil]; if(self.file && !self.engine.running)[self.engine startAndReturnError:nil]; [self updateNowPlaying]; }
+- (void)routeChanged:(NSNotification*)n {
+    if(self.audioInterrupted) return;
+    if(self.playing && [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue]==AVAudioSessionRouteChangeReasonOldDeviceUnavailable){ [self playPause]; return; }
+    [self updateNowPlaying];
+}
 - (void)dealloc { [self.eightDTimer invalidate]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
 
@@ -356,6 +381,16 @@ static UIImage *MelodiaPlaceholder(void) {
     UIImage *result=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext(); return result;
 }
 
+static UIImage *MelodiaRowArtwork(NSURL *url) {
+    UIImage *source=MelodiaArtwork(url)?:MelodiaPlaceholder();
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(50,50),NO,0);
+    CGFloat scale=MAX(50.0/MAX(1.0,source.size.width),50.0/MAX(1.0,source.size.height));
+    CGSize size=CGSizeMake(source.size.width*scale,source.size.height*scale);
+    [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0,0,50,50) cornerRadius:7] addClip];
+    [source drawInRect:CGRectMake((50-size.width)/2,(50-size.height)/2,size.width,size.height)];
+    UIImage *image=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext(); return image;
+}
+
 static UILabel *Label(NSString *text, CGFloat size, UIFontWeight weight){ UILabel*l=[UILabel new];l.text=text;l.textColor=UIColor.whiteColor;l.font=[UIFont systemFontOfSize:size weight:weight];l.translatesAutoresizingMaskIntoConstraints=NO;return l; }
 static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:title forState:UIControlStateNormal];[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];b.backgroundColor=CARD();b.layer.cornerRadius=18;b.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];b.translatesAutoresizingMaskIntoConstraints=NO;return b; }
 
@@ -426,7 +461,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     cell.textLabel.text=url.lastPathComponent.stringByDeletingPathExtension;
     cell.textLabel.textColor=UIColor.whiteColor; cell.textLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     cell.detailTextLabel.text=MelodiaArtist(url); cell.detailTextLabel.textColor=SUBTLE();
-    cell.imageView.image=MelodiaArtwork(url)?:MelodiaPlaceholder();
+    cell.imageView.image=MelodiaRowArtwork(url);
     cell.imageView.layer.cornerRadius=8; cell.imageView.clipsToBounds=YES;
     return cell;
 }
@@ -784,7 +819,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 }
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{return self.visibleTracks.count;}
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)i { UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"c"];if(!c)c=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"]; NSURL*u=self.visibleTracks[i.row];c.backgroundColor=UIColor.clearColor;c.textLabel.text=u.lastPathComponent.stringByDeletingPathExtension;c.textLabel.textColor=UIColor.whiteColor;c.textLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];c.detailTextLabel.text=MelodiaArtist(u);c.detailTextLabel.textColor=SUBTLE();c.accessoryType=UITableViewCellAccessoryNone;
-    c.imageView.image=MelodiaArtwork(u)?:MelodiaPlaceholder();
+    c.imageView.image=MelodiaRowArtwork(u);
     c.imageView.layer.cornerRadius=7;c.imageView.layer.masksToBounds=YES;
     c.imageView.contentMode=UIViewContentModeScaleAspectFill;
     [self updateSelectionIndicatorForCell:c track:u];
@@ -935,6 +970,9 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     UILayoutGuide *playerPage=[UILayoutGuide new]; [content addLayoutGuide:playerPage];
     NSLayoutConstraint *pageHeight=[playerPage.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor]; pageHeight.priority=999;
     NSLayoutConstraint *coverWidth=nil;
+    UILayoutGuide *artGap=[UILayoutGuide new]; [content addLayoutGuide:artGap];
+    UILayoutGuide *controlsGap=[UILayoutGuide new]; [content addLayoutGuide:controlsGap];
+    NSLayoutConstraint *balancedGaps=[artGap.heightAnchor constraintEqualToAnchor:controlsGap.heightAnchor multiplier:1.15]; balancedGaps.priority=900;
 
     self.coverView=[UIImageView new]; self.coverView.image=MelodiaArtwork(self.trackURL)?:MelodiaPlaceholder();
     self.coverView.contentMode=UIViewContentModeScaleAspectFill; self.coverView.clipsToBounds=YES;
@@ -989,14 +1027,17 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 
     coverWidth=[self.coverView.widthAnchor constraintEqualToAnchor:content.widthAnchor multiplier:.82]; coverWidth.priority=750;
     [NSLayoutConstraint activateConstraints:@[
-        pageHeight, coverWidth, [playerPage.topAnchor constraintEqualToAnchor:content.topAnchor], [playerPage.leadingAnchor constraintEqualToAnchor:content.leadingAnchor], [playerPage.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        pageHeight, coverWidth, balancedGaps,
+        [artGap.topAnchor constraintEqualToAnchor:self.coverView.bottomAnchor], [artGap.bottomAnchor constraintEqualToAnchor:self.titleLabel.topAnchor],
+        [controlsGap.topAnchor constraintEqualToAnchor:self.artistLabel.bottomAnchor], [controlsGap.bottomAnchor constraintEqualToAnchor:transport.topAnchor],
+        [playerPage.topAnchor constraintEqualToAnchor:content.topAnchor], [playerPage.leadingAnchor constraintEqualToAnchor:content.leadingAnchor], [playerPage.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor], [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor], [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor], [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor], [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor], [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor], [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
-        [self.coverView.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [self.coverView.topAnchor constraintEqualToAnchor:content.topAnchor constant:28],
         [self.coverView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [self.coverView.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor multiplier:.82], [self.coverView.widthAnchor constraintGreaterThanOrEqualToConstant:120],
         [self.coverView.heightAnchor constraintEqualToAnchor:self.coverView.widthAnchor],
-        [self.titleLabel.topAnchor constraintEqualToAnchor:self.coverView.bottomAnchor constant:22], [self.titleLabel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [self.titleLabel.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-70],
+        [self.titleLabel.topAnchor constraintGreaterThanOrEqualToAnchor:self.coverView.bottomAnchor constant:24], [self.titleLabel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [self.titleLabel.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-70],
         [self.artistLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:5],
         [self.artistLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
         [self.artistLabel.trailingAnchor constraintEqualToAnchor:self.titleLabel.trailingAnchor],
@@ -1007,7 +1048,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.resetButton.centerYAnchor constraintEqualToAnchor:presets.centerYAnchor], [self.resetButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12], [self.resetButton.widthAnchor constraintEqualToConstant:26], [self.resetButton.heightAnchor constraintEqualToConstant:26],
         [self.eightDButton.topAnchor constraintEqualToAnchor:presets.bottomAnchor constant:9], [self.eightDButton.centerXAnchor constraintEqualToAnchor:content.centerXAnchor], [self.eightDButton.widthAnchor constraintEqualToConstant:126], [self.eightDButton.heightAnchor constraintEqualToConstant:30],
         [stack.topAnchor constraintEqualToAnchor:self.eightDButton.bottomAnchor constant:18], [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26],
-        [transport.topAnchor constraintGreaterThanOrEqualToAnchor:self.artistLabel.bottomAnchor constant:16], [transport.bottomAnchor constraintEqualToAnchor:playerPage.bottomAnchor constant:-24], [transport.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [transport.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [transport.heightAnchor constraintEqualToConstant:212],
+        [transport.topAnchor constraintGreaterThanOrEqualToAnchor:self.artistLabel.bottomAnchor constant:16], [transport.bottomAnchor constraintEqualToAnchor:playerPage.bottomAnchor constant:-24], [transport.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [transport.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [transport.heightAnchor constraintEqualToConstant:220],
         [self.progressSlider.topAnchor constraintEqualToAnchor:transport.topAnchor constant:16], [self.progressSlider.leadingAnchor constraintEqualToAnchor:transport.leadingAnchor constant:18], [self.progressSlider.trailingAnchor constraintEqualToAnchor:transport.trailingAnchor constant:-18],
         [self.elapsedLabel.topAnchor constraintEqualToAnchor:self.progressSlider.bottomAnchor constant:2], [self.elapsedLabel.leadingAnchor constraintEqualToAnchor:self.progressSlider.leadingAnchor],
         [self.remainingLabel.topAnchor constraintEqualToAnchor:self.progressSlider.bottomAnchor constant:2], [self.remainingLabel.trailingAnchor constraintEqualToAnchor:self.progressSlider.trailingAnchor],
@@ -1169,6 +1210,6 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 @interface AppDelegate : UIResponder <UIApplicationDelegate> @property (nonatomic, strong) UIWindow *window; @end
 @implementation AppDelegate
 - (BOOL)application:(UIApplication*)app didFinishLaunchingWithOptions:(NSDictionary*)opts { self.window=[[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];LibraryVC*l=[LibraryVC new];UINavigationController*n=[[UINavigationController alloc] initWithRootViewController:l];n.navigationBar.barStyle=UIBarStyleBlack;n.navigationBar.translucent=YES;self.window.rootViewController=n;[self.window makeKeyAndVisible];return YES; }
-- (void)applicationDidBecomeActive:(UIApplication*)application { [AVAudioSession.sharedInstance setActive:YES error:nil]; }
+
 @end
 int main(int argc,char*argv[]){@autoreleasepool{return UIApplicationMain(argc,argv,nil,NSStringFromClass(AppDelegate.class));}}
