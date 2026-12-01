@@ -284,6 +284,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 @property (nonatomic, strong) UILabel *titleLabel,*elapsedLabel,*remainingLabel;
 @property (nonatomic, strong) UIButton *playButton,*saveButton,*exportButton,*previousButton,*nextButton,*shuffleButton,*repeatButton,*reverbTypeButton,*eightDButton,*slowedPresetButton,*nightcorePresetButton,*resetButton;
 @property (nonatomic, strong) UISlider *progressSlider,*volumeSlider;
+@property (nonatomic, strong) MPVolumeView *systemVolume;
 @property (nonatomic, strong) UIImageView *coverView,*backgroundCover;
 @property (nonatomic, strong) UILabel *artistLabel;
 @property (nonatomic, strong) UIButton *favoriteButton;
@@ -299,7 +300,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 @property (nonatomic, strong) UIScrollView *preferencesScroll;
 @end
 
-@interface LibraryVC : UIViewController <UITableViewDataSource,UITableViewDelegate,UIDocumentPickerDelegate,UISearchBarDelegate,MPMediaPickerControllerDelegate>
+@interface LibraryVC : UIViewController <UITableViewDataSource,UITableViewDelegate,UIDocumentPickerDelegate,UISearchBarDelegate>
 @property (nonatomic, strong) NSMutableArray<NSURL*> *tracks;
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) AudioController *audio;
@@ -324,7 +325,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 - (void)playTrackURL:(NSURL*)u;
 - (NSInteger)nextIndexFrom:(NSInteger)i;
 - (NSInteger)previousIndexFrom:(NSInteger)i;
-- (UIMenu*)importMenu;
+- (void)openFilesPickerForFolder:(BOOL)folder;
 @end
 
 static UIImage *MelodiaArtwork(NSURL *url) {
@@ -372,7 +373,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     UIView *previous=sectionTitle;
     for(NSString *name in MelodiaSections()) {
         UILabel *label=Label(name,16,UIFontWeightMedium); [self.view addSubview:label];
-        UISwitch *toggle=[UISwitch new]; toggle.on=MelodiaSectionEnabled(name); toggle.accessibilityLabel=name;
+        UISwitch *toggle=[UISwitch new]; toggle.onTintColor=ACCENT(); toggle.on=MelodiaSectionEnabled(name); toggle.accessibilityLabel=name;
         toggle.translatesAutoresizingMaskIntoConstraints=NO;
         objc_setAssociatedObject(toggle,@selector(sectionChanged:),name,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [toggle addTarget:self action:@selector(sectionChanged:) forControlEvents:UIControlEventValueChanged]; [self.view addSubview:toggle];
@@ -394,8 +395,9 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegmentIndex forKey:@"library.sort"];
     [NSNotificationCenter.defaultCenter postNotificationName:MelodiaLibraryChanged object:nil];
 }
-- (void)colorChanged:(UIColorWell*)w { if(w.selectedColor){SaveAccent(w.selectedColor);self.preview.backgroundColor=w.selectedColor;} }
-- (void)reset { UIColor*c=[UIColor colorWithRed:.24 green:.64 blue:.95 alpha:1];self.colorWell.selectedColor=c;SaveAccent(c);self.preview.backgroundColor=c; }
+- (void)refreshAccentControls { self.preview.backgroundColor=ACCENT(); for(UIView *v in self.view.subviews) if([v isKindOfClass:UISwitch.class]) ((UISwitch*)v).onTintColor=ACCENT(); }
+- (void)colorChanged:(UIColorWell*)w { if(w.selectedColor){SaveAccent(w.selectedColor);[self refreshAccentControls];} }
+- (void)reset { UIColor*c=[UIColor colorWithRed:.24 green:.64 blue:.95 alpha:1];self.colorWell.selectedColor=c;SaveAccent(c);[self refreshAccentControls]; }
 @end
 
 @interface MelodiaSearchDelegate : NSObject <UITableViewDataSource,UITableViewDelegate,UISearchResultsUpdating>
@@ -437,6 +439,8 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 @end
 
 @implementation LibraryVC
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self.navigationController setNavigationBarHidden:YES animated:animated]; }
+- (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [self.navigationController setNavigationBarHidden:NO animated:animated]; }
 - (void)viewDidLoad { [super viewDidLoad]; self.view.backgroundColor=BG(); self.audio=[AudioController new]; self.tracks=[NSMutableArray new];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(remoteNextTrack:) name:SRNextTrackNotification object:self.audio];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(remotePreviousTrack:) name:SRPreviousTrackNotification object:self.audio];
@@ -466,7 +470,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [self.view addSubview:libraryActions];
     self.table=[[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain]; self.table.backgroundColor=UIColor.clearColor; self.table.separatorColor=[UIColor colorWithWhite:.16 alpha:1]; self.table.rowHeight=62; self.table.dataSource=self; self.table.delegate=self; self.table.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:self.table];
     [NSLayoutConstraint activateConstraints:@[
-        [library.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20],
+        [library.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:6],
         [library.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
         [libraryActions.topAnchor constraintEqualToAnchor:library.bottomAnchor constant:2],
         [libraryActions.leadingAnchor constraintEqualToAnchor:library.leadingAnchor],
@@ -485,7 +489,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.glassDock=[[UIVisualEffectView alloc] initWithEffect:effect];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateDockAccent) name:SRAccentChangedNotification object:nil];
     self.glassDock.translatesAutoresizingMaskIntoConstraints=NO;
-    self.glassDock.layer.cornerRadius=28;
+    self.glassDock.layer.cornerRadius=25;
     self.glassDock.layer.masksToBounds=YES;
     self.glassDock.layer.borderWidth=.8;
     self.glassDock.layer.borderColor=[UIColor colorWithWhite:1 alpha:.16].CGColor;
@@ -494,7 +498,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [self.glassDock.contentView addSubview:tabs];
     NSArray *symbols=@[@"square.stack.fill",@"tray.and.arrow.down",@"magnifyingglass",@"gearshape.fill"];
     NSArray *names=@[@"Library",@"Import",@"Search",@"Settings"];
-    UIImageSymbolConfiguration *dockIcons=[UIImageSymbolConfiguration configurationWithPointSize:25 weight:UIImageSymbolWeightMedium];
+    UIImageSymbolConfiguration *dockIcons=[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium];
     self.dockButtons=[NSMutableArray new];
     for(NSInteger j=0;j<4;j++){
         UIButton *tab=[UIButton buttonWithType:UIButtonTypeSystem];tab.tag=500+j;
@@ -503,12 +507,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         if(j==0) tab.accessibilityTraits |= UIAccessibilityTraitSelected;
         tab.contentHorizontalAlignment=UIControlContentHorizontalAlignmentCenter;
         tab.imageView.contentMode=UIViewContentModeScaleAspectFit;
-        if(j==1){
-            tab.menu=[self importMenu];
-            tab.showsMenuAsPrimaryAction=YES;
-        }else{
-            [tab addTarget:self action:@selector(dockTapped:) forControlEvents:UIControlEventTouchUpInside];
-        }
+        [tab addTarget:self action:@selector(dockTapped:) forControlEvents:UIControlEventTouchUpInside];
         [tabs addArrangedSubview:tab];
         [self.dockButtons addObject:tab];
     }
@@ -547,8 +546,8 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [NSLayoutConstraint activateConstraints:@[
         [self.glassDock.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
         [self.glassDock.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
-        [self.glassDock.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
-        [self.glassDock.heightAnchor constraintEqualToConstant:66],
+        [self.glassDock.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:4],
+        [self.glassDock.heightAnchor constraintEqualToConstant:52],
         [tabs.leadingAnchor constraintEqualToAnchor:self.glassDock.contentView.leadingAnchor constant:8],
         [tabs.trailingAnchor constraintEqualToAnchor:self.glassDock.contentView.trailingAnchor constant:-8],
         [tabs.topAnchor constraintEqualToAnchor:self.glassDock.contentView.topAnchor],
@@ -610,6 +609,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 }
 - (void)toggleMiniPlayback { if(self.audio.file){[self.audio playPause];[self updateNowPlayingButton];} }
 - (void)dockTapped:(UIButton*)b { switch(b.tag-500){case 0:self.searchBar.hidden=YES;self.searchBar.text=@"";[self filterTracks];break;
+    case 1:if(!self.importing)[self openFilesPickerForFolder:NO];break;
     case 2:[self openSearch];break;
     case 3:[self openSettings];break;} }
 - (void)openSearch {
@@ -692,19 +692,6 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     }];
     [self.selectedTracks intersectSet:[NSSet setWithArray:self.tracks]];
     [self filterTracks];
-}
-- (UIMenu*)importMenu {
-    __block LibraryVC *library=self;
-    UIAction *files=[UIAction actionWithTitle:@"Audio Files" image:[UIImage systemImageNamed:@"doc"] identifier:nil handler:^(__kindof UIAction *action) {
-        [library openFilesPickerForFolder:NO];
-    }];
-    UIAction *folder=[UIAction actionWithTitle:@"Music Folder" image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(__kindof UIAction *action) {
-        [library openFilesPickerForFolder:YES];
-    }];
-    UIAction *music=[UIAction actionWithTitle:@"Music Library" image:[UIImage systemImageNamed:@"music.note.list"] identifier:nil handler:^(__kindof UIAction *action) {
-        [library openMusicPicker];
-    }];
-    return [UIMenu menuWithTitle:@"Import" children:@[files,folder,music]];
 }
 - (void)openFilesPickerForFolder:(BOOL)folder {
     UTType *type=folder?UTTypeFolder:UTTypeAudio;
@@ -793,70 +780,6 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         dispatch_async(dispatch_get_main_queue(), ^{
             [self finishImportWithCount:imported failed:failed emptyMessage:@"Choose readable MP3, M4A, WAV, AAC, AIFF, CAF or FLAC files."];
         });
-    });
-}
-- (void)openMusicPicker {
-    [MPMediaLibrary requestAuthorization:^(MPMediaLibraryAuthorizationStatus status) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if(status!=MPMediaLibraryAuthorizationStatusAuthorized) {
-                [self showLibraryMessage:@"Music Library Access" text:@"Allow Media & Apple Music access for Melodia in Settings to import songs."];
-                return;
-            }
-            MPMediaPickerController *picker=[[MPMediaPickerController alloc] initWithMediaTypes:MPMediaTypeMusic];
-            picker.delegate=self;
-            picker.allowsPickingMultipleItems=YES;
-            picker.showsCloudItems=NO;
-            picker.showsItemsWithProtectedAssets=NO;
-            picker.prompt=@"Choose downloaded songs without DRM";
-            [self presentViewController:picker animated:YES completion:nil];
-        });
-    }];
-}
-- (void)mediaPickerDidCancel:(MPMediaPickerController*)picker {
-    [picker dismissViewControllerAnimated:YES completion:nil];
-}
-- (void)mediaPicker:(MPMediaPickerController*)picker didPickMediaItems:(MPMediaItemCollection*)collection {
-    [picker dismissViewControllerAnimated:YES completion:^{
-        if(!collection.items.count || self.importing) return;
-        self.importing=YES;
-        [self updateSelectionControls];
-        NSURL *library=[self libraryDir];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-            [self exportMusicItems:collection.items index:0 imported:0 library:library];
-        });
-    }];
-}
-- (void)exportMusicItems:(NSArray<MPMediaItem*>*)items index:(NSUInteger)index imported:(NSUInteger)imported library:(NSURL*)library {
-    // Export one track at a time to keep memory and temporary disk usage bounded.
-    while(index<items.count) {
-        MPMediaItem *item=items[index++];
-        NSURL *source=item.assetURL;
-        if(!source || item.hasProtectedAsset || item.isCloudItem) continue;
-        AVURLAsset *asset=[AVURLAsset URLAssetWithURL:source options:nil];
-        if(asset.hasProtectedContent) continue;
-        AVAssetExportSession *exporter=[AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetAppleM4A];
-        if(![exporter.supportedFileTypes containsObject:AVFileTypeAppleM4A]) continue;
-
-        NSString *title=item.title.length?item.title:@"Song";
-        NSArray *parts=[title componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\r\n"]];
-        NSString *name=[[parts componentsJoinedByString:@" "] stringByTrimmingCharactersInSet:
-            [NSCharacterSet characterSetWithCharactersInString:@" ."]];
-        NSString *filename=[(name.length?name:@"Song") stringByAppendingPathExtension:@"m4a"];
-        NSString *temporaryName=[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"];
-        NSURL *temporary=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:temporaryName]];
-        exporter.outputURL=temporary;
-        exporter.outputFileType=AVFileTypeAppleM4A;
-        [exporter exportAsynchronouslyWithCompletionHandler:^{
-            BOOL copied=exporter.status==AVAssetExportSessionStatusCompleted && MelodiaCopyTrack(temporary,library,filename);
-            [NSFileManager.defaultManager removeItemAtURL:temporary error:nil];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-                [self exportMusicItems:items index:index imported:imported+(copied?1:0) library:library];
-            });
-        }];
-        return;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self finishImportWithCount:imported failed:items.count-imported emptyMessage:@"Only downloaded, unprotected songs that iOS can export are available for editing."];
     });
 }
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{return self.visibleTracks.count;}
@@ -1007,8 +930,11 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioStateChanged) name:SRAudioStateChangedNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(trackChanged:) name:SRTrackChangedNotification object:self.audio];
 
-    UIScrollView *scroll=[UIScrollView new]; scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever; scroll.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:scroll];
+    UIScrollView *scroll=[UIScrollView new]; scroll.contentInsetAdjustmentBehavior=UIScrollViewContentInsetAdjustmentNever; scroll.alwaysBounceVertical=YES; scroll.directionalLockEnabled=YES; scroll.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:scroll];
     UIView *content=[UIView new]; content.translatesAutoresizingMaskIntoConstraints=NO; [scroll addSubview:content];
+    UILayoutGuide *playerPage=[UILayoutGuide new]; [content addLayoutGuide:playerPage];
+    NSLayoutConstraint *pageHeight=[playerPage.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor]; pageHeight.priority=999;
+    NSLayoutConstraint *coverWidth=nil;
 
     self.coverView=[UIImageView new]; self.coverView.image=MelodiaArtwork(self.trackURL)?:MelodiaPlaceholder();
     self.coverView.contentMode=UIViewContentModeScaleAspectFill; self.coverView.clipsToBounds=YES;
@@ -1034,7 +960,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.eightDButton=Button(@"8D: Off"); self.eightDButton.layer.cornerRadius=13; self.eightDButton.titleLabel.font=[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; self.eightDButton.showsMenuAsPrimaryAction=YES; [content addSubview:self.eightDButton];
 
     UIView *transport=[UIView new]; transport.backgroundColor=UIColor.clearColor; transport.layer.cornerRadius=22; transport.translatesAutoresizingMaskIntoConstraints=NO; [content addSubview:transport];
-    self.progressSlider=[UISlider new]; self.progressSlider.minimumValue=0; self.progressSlider.maximumValue=1; self.progressSlider.minimumTrackTintColor=ACCENT(); self.progressSlider.translatesAutoresizingMaskIntoConstraints=NO; [self.progressSlider setThumbImage:[self subtleThumb] forState:UIControlStateNormal]; [self.progressSlider addTarget:self action:@selector(scrubBegan:) forControlEvents:UIControlEventTouchDown]; [self.progressSlider addTarget:self action:@selector(scrubChanged:) forControlEvents:UIControlEventValueChanged]; [self.progressSlider addTarget:self action:@selector(scrubEnded:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel]; [transport addSubview:self.progressSlider];
+    self.progressSlider=[UISlider new]; self.progressSlider.minimumValue=0; self.progressSlider.maximumValue=1; self.progressSlider.minimumTrackTintColor=ACCENT(); self.progressSlider.translatesAutoresizingMaskIntoConstraints=NO; [self.progressSlider setThumbImage:[self invisibleThumb] forState:UIControlStateNormal]; [self.progressSlider setThumbImage:[self invisibleThumb] forState:UIControlStateHighlighted]; [self.progressSlider addTarget:self action:@selector(scrubBegan:) forControlEvents:UIControlEventTouchDown]; [self.progressSlider addTarget:self action:@selector(scrubChanged:) forControlEvents:UIControlEventValueChanged]; [self.progressSlider addTarget:self action:@selector(scrubEnded:) forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside|UIControlEventTouchCancel]; [transport addSubview:self.progressSlider];
     self.elapsedLabel=Label(@"0:00",12.5,UIFontWeightMedium); self.elapsedLabel.textColor=SUBTLE(); [transport addSubview:self.elapsedLabel];
     self.remainingLabel=Label(@"−0:00",12.5,UIFontWeightMedium); self.remainingLabel.textColor=SUBTLE(); self.remainingLabel.textAlignment=NSTextAlignmentRight; [transport addSubview:self.remainingLabel];
     self.previousButton=Button(@"◀︎|"); self.previousButton.titleLabel.font=[UIFont systemFontOfSize:19 weight:UIFontWeightSemibold]; [self.previousButton addTarget:self action:@selector(previousTrack) forControlEvents:UIControlEventTouchUpInside]; [transport addSubview:self.previousButton];
@@ -1045,12 +971,12 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     for(UIButton *b in @[self.previousButton,self.playButton,self.nextButton,self.shuffleButton,self.repeatButton]) {
         b.backgroundColor=UIColor.clearColor;
     }
-    MPVolumeView *systemVolume=[[MPVolumeView alloc] initWithFrame:CGRectZero]; systemVolume.translatesAutoresizingMaskIntoConstraints=NO;
+    MPVolumeView *systemVolume=[[MPVolumeView alloc] initWithFrame:CGRectZero]; self.systemVolume=systemVolume; systemVolume.translatesAutoresizingMaskIntoConstraints=NO;
     systemVolume.showsRouteButton=NO; systemVolume.showsVolumeSlider=YES; [transport addSubview:systemVolume];
-    self.volumeSlider=nil;
+    self.volumeSlider=nil; [self styleSystemVolume];
     [NSLayoutConstraint activateConstraints:@[[systemVolume.leadingAnchor constraintEqualToAnchor:transport.leadingAnchor constant:22],
         [systemVolume.trailingAnchor constraintEqualToAnchor:transport.trailingAnchor constant:-22],
-        [systemVolume.topAnchor constraintEqualToAnchor:self.playButton.bottomAnchor constant:10],
+        [systemVolume.topAnchor constraintEqualToAnchor:self.playButton.bottomAnchor constant:26],
         [systemVolume.heightAnchor constraintEqualToConstant:35]]];
 
     UIStackView *stack=[UIStackView new]; stack.axis=UILayoutConstraintAxisVertical; stack.spacing=25; stack.translatesAutoresizingMaskIntoConstraints=NO; [content addSubview:stack];
@@ -1061,30 +987,31 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 
     UILabel *hint=Label(@"Changes are previewed live. Save keeps your effects in Melodia. Export creates a new audio file without changing the original.",12.5,UIFontWeightRegular); hint.textColor=SUBTLE(); hint.numberOfLines=0; [content addSubview:hint];
 
+    coverWidth=[self.coverView.widthAnchor constraintEqualToAnchor:content.widthAnchor multiplier:.82]; coverWidth.priority=750;
     [NSLayoutConstraint activateConstraints:@[
+        pageHeight, coverWidth, [playerPage.topAnchor constraintEqualToAnchor:content.topAnchor], [playerPage.leadingAnchor constraintEqualToAnchor:content.leadingAnchor], [playerPage.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor], [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor], [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor], [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor], [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor], [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor], [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
         [self.coverView.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
         [self.coverView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-        [self.coverView.widthAnchor constraintEqualToAnchor:content.widthAnchor multiplier:.82],
+        [self.coverView.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor multiplier:.82], [self.coverView.widthAnchor constraintGreaterThanOrEqualToConstant:120],
         [self.coverView.heightAnchor constraintEqualToAnchor:self.coverView.widthAnchor],
         [self.titleLabel.topAnchor constraintEqualToAnchor:self.coverView.bottomAnchor constant:22], [self.titleLabel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [self.titleLabel.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-70],
         [self.artistLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:5],
         [self.artistLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
         [self.artistLabel.trailingAnchor constraintEqualToAnchor:self.titleLabel.trailingAnchor],
         [self.favoriteButton.centerYAnchor constraintEqualToAnchor:self.titleLabel.centerYAnchor],[self.favoriteButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-22],[self.favoriteButton.widthAnchor constraintEqualToConstant:42],[self.favoriteButton.heightAnchor constraintEqualToConstant:42],
-        [fileActions.topAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.bottomAnchor constant:34],
-        [fileActions.topAnchor constraintGreaterThanOrEqualToAnchor:transport.bottomAnchor constant:85], [fileActions.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [fileActions.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [fileActions.heightAnchor constraintEqualToConstant:44],
+        [fileActions.topAnchor constraintEqualToAnchor:playerPage.bottomAnchor constant:24], [fileActions.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [fileActions.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [fileActions.heightAnchor constraintEqualToConstant:44],
         [presetsLabel.topAnchor constraintEqualToAnchor:fileActions.bottomAnchor constant:12], [presetsLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [presets.topAnchor constraintEqualToAnchor:presetsLabel.bottomAnchor constant:7], [presets.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:52], [presets.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-52], [presets.heightAnchor constraintEqualToConstant:34],
         [self.resetButton.centerYAnchor constraintEqualToAnchor:presets.centerYAnchor], [self.resetButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12], [self.resetButton.widthAnchor constraintEqualToConstant:26], [self.resetButton.heightAnchor constraintEqualToConstant:26],
         [self.eightDButton.topAnchor constraintEqualToAnchor:presets.bottomAnchor constant:9], [self.eightDButton.centerXAnchor constraintEqualToAnchor:content.centerXAnchor], [self.eightDButton.widthAnchor constraintEqualToConstant:126], [self.eightDButton.heightAnchor constraintEqualToConstant:30],
         [stack.topAnchor constraintEqualToAnchor:self.eightDButton.bottomAnchor constant:18], [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26],
-        [transport.topAnchor constraintEqualToAnchor:self.artistLabel.bottomAnchor constant:24], [transport.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [transport.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [transport.heightAnchor constraintEqualToConstant:184],
+        [transport.topAnchor constraintGreaterThanOrEqualToAnchor:self.artistLabel.bottomAnchor constant:16], [transport.bottomAnchor constraintEqualToAnchor:playerPage.bottomAnchor constant:-24], [transport.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [transport.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [transport.heightAnchor constraintEqualToConstant:212],
         [self.progressSlider.topAnchor constraintEqualToAnchor:transport.topAnchor constant:16], [self.progressSlider.leadingAnchor constraintEqualToAnchor:transport.leadingAnchor constant:18], [self.progressSlider.trailingAnchor constraintEqualToAnchor:transport.trailingAnchor constant:-18],
         [self.elapsedLabel.topAnchor constraintEqualToAnchor:self.progressSlider.bottomAnchor constant:2], [self.elapsedLabel.leadingAnchor constraintEqualToAnchor:self.progressSlider.leadingAnchor],
         [self.remainingLabel.topAnchor constraintEqualToAnchor:self.progressSlider.bottomAnchor constant:2], [self.remainingLabel.trailingAnchor constraintEqualToAnchor:self.progressSlider.trailingAnchor],
-        [self.playButton.centerXAnchor constraintEqualToAnchor:transport.centerXAnchor], [self.playButton.topAnchor constraintEqualToAnchor:self.elapsedLabel.bottomAnchor constant:12], [self.playButton.widthAnchor constraintEqualToConstant:50], [self.playButton.heightAnchor constraintEqualToConstant:42],
+        [self.playButton.centerXAnchor constraintEqualToAnchor:transport.centerXAnchor], [self.playButton.topAnchor constraintEqualToAnchor:self.elapsedLabel.bottomAnchor constant:22], [self.playButton.widthAnchor constraintEqualToConstant:50], [self.playButton.heightAnchor constraintEqualToConstant:42],
         [self.previousButton.centerYAnchor constraintEqualToAnchor:self.playButton.centerYAnchor], [self.previousButton.trailingAnchor constraintEqualToAnchor:self.playButton.leadingAnchor constant:-14], [self.previousButton.widthAnchor constraintEqualToConstant:46], [self.previousButton.heightAnchor constraintEqualToConstant:40],
         [self.nextButton.centerYAnchor constraintEqualToAnchor:self.playButton.centerYAnchor], [self.nextButton.leadingAnchor constraintEqualToAnchor:self.playButton.trailingAnchor constant:14], [self.nextButton.widthAnchor constraintEqualToConstant:46], [self.nextButton.heightAnchor constraintEqualToConstant:40],
         [self.shuffleButton.centerYAnchor constraintEqualToAnchor:self.playButton.centerYAnchor], [self.shuffleButton.trailingAnchor constraintEqualToAnchor:self.previousButton.leadingAnchor constant:-8], [self.shuffleButton.widthAnchor constraintEqualToConstant:42], [self.shuffleButton.heightAnchor constraintEqualToConstant:40],
@@ -1107,7 +1034,26 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 - (void)scrubEnded:(UISlider*)s { self.scrubbing=NO; [self.audio seekTo:s.value]; [self updateProgress]; }
 - (void)refreshFavorite { [self.favoriteButton setImage:[UIImage systemImageNamed:(MelodiaIsFavorite(self.trackURL)?@"heart.fill":@"heart")] forState:UIControlStateNormal]; self.favoriteButton.tintColor=MelodiaIsFavorite(self.trackURL)?ACCENT():UIColor.whiteColor; }
 - (void)toggleFavorite { MelodiaSetFavorite(self.trackURL,!MelodiaIsFavorite(self.trackURL)); [self refreshFavorite]; }
-- (void)accentChanged { self.saveButton.backgroundColor=[UIColor colorWithWhite:1 alpha:.15]; self.exportButton.backgroundColor=[UIColor colorWithWhite:1 alpha:.15]; self.progressSlider.minimumTrackTintColor=ACCENT(); for(UISlider*s in self.sliders.allValues)s.minimumTrackTintColor=ACCENT(); [self refreshPlaybackModeButtons]; [self refreshEffectMenus]; }
+- (UIImage*)invisibleThumb {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(2,2),NO,0);
+    UIImage *image=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext(); return image;
+}
+- (UIImage*)volumeTrack:(UIColor*)color height:(CGFloat)height {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(24,height),NO,0);
+    [color setFill]; [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0,0,24,height) cornerRadius:height/2] fill];
+    UIImage *image=UIGraphicsGetImageFromCurrentImageContext(); UIGraphicsEndImageContext();
+    return [image resizableImageWithCapInsets:UIEdgeInsetsMake(0,10,0,10) resizingMode:UIImageResizingModeStretch];
+}
+- (void)styleSystemVolume {
+    self.systemVolume.tintColor=ACCENT();
+    [self.systemVolume setVolumeThumbImage:[self invisibleThumb] forState:UIControlStateNormal];
+    [self.systemVolume setVolumeThumbImage:[self invisibleThumb] forState:UIControlStateHighlighted];
+    [self.systemVolume setMinimumVolumeSliderImage:[self volumeTrack:ACCENT() height:6] forState:UIControlStateNormal];
+    [self.systemVolume setMaximumVolumeSliderImage:[self volumeTrack:[UIColor colorWithWhite:1 alpha:.18] height:6] forState:UIControlStateNormal];
+    [self.systemVolume setMinimumVolumeSliderImage:[self volumeTrack:ACCENT() height:12] forState:UIControlStateHighlighted];
+    [self.systemVolume setMaximumVolumeSliderImage:[self volumeTrack:[UIColor colorWithWhite:1 alpha:.22] height:12] forState:UIControlStateHighlighted];
+}
+- (void)accentChanged { [self styleSystemVolume]; self.saveButton.backgroundColor=[UIColor colorWithWhite:1 alpha:.15]; self.exportButton.backgroundColor=[UIColor colorWithWhite:1 alpha:.15]; self.progressSlider.minimumTrackTintColor=ACCENT(); for(UISlider*s in self.sliders.allValues)s.minimumTrackTintColor=ACCENT(); [self refreshPlaybackModeButtons]; [self refreshEffectMenus]; }
 - (void)audioStateChanged { [self.playButton setTitle:(self.audio.playing?@"❚❚":@"▶︎") forState:UIControlStateNormal]; [self updateProgress]; }
 - (void)trackChanged:(NSNotification*)n { if(!self.audio.url)return; self.trackURL=self.audio.url; self.titleLabel.text=self.trackURL.lastPathComponent.stringByDeletingPathExtension;
     self.artistLabel.text=MelodiaArtist(self.trackURL); self.coverView.image=MelodiaArtwork(self.trackURL)?:MelodiaPlaceholder(); self.backgroundCover.image=MelodiaArtwork(self.trackURL); [self refreshFavorite];
