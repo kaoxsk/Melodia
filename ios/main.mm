@@ -78,6 +78,28 @@ static UIImage *MelodiaArtwork(NSURL *url);
 static UIImage *MelodiaPlaceholder(void);
 static NSString *MelodiaArtist(NSURL *url);
 
+static BOOL MelodiaIsAudioFile(NSURL *url) {
+    NSString *extension=url.pathExtension.lowercaseString;
+    return [@[@"mp3",@"m4a",@"wav",@"aac",@"aif",@"aiff",@"caf",@"flac"] containsObject:extension];
+}
+
+static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) {
+    NSFileManager *files=NSFileManager.defaultManager;
+    NSString *base=filename.stringByDeletingPathExtension;
+    NSString *extension=filename.pathExtension;
+    NSURL *destination=[library URLByAppendingPathComponent:filename isDirectory:NO];
+    for (NSInteger suffix=2; [files fileExistsAtPath:destination.path]; suffix++) {
+        NSString *name=[NSString stringWithFormat:@"%@ %ld",base,(long)suffix];
+        destination=[library URLByAppendingPathComponent:[name stringByAppendingPathExtension:extension] isDirectory:NO];
+    }
+    NSString *temporaryName=[@"." stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSURL *temporary=[library URLByAppendingPathComponent:temporaryName isDirectory:NO];
+    BOOL copied=[files copyItemAtURL:source toURL:temporary error:nil];
+    BOOL imported=copied && [files moveItemAtURL:temporary toURL:destination error:nil];
+    if(!imported) [files removeItemAtURL:temporary error:nil];
+    return imported;
+}
+
 @interface TrackSettings : NSObject
 @property float speed, pitch, reverb, bass;
 @property NSInteger reverbPreset;
@@ -112,6 +134,7 @@ static NSString *MelodiaArtist(NSURL *url);
 - (BOOL)load:(NSURL*)url error:(NSError**)error;
 - (void)playPause;
 - (void)stop;
+- (void)unload;
 - (void)apply:(TrackSettings*)s;
 - (void)updateNowPlaying;
 - (void)seekTo:(NSTimeInterval)seconds;
@@ -188,6 +211,16 @@ static NSString *MelodiaArtist(NSURL *url);
     [self updateNowPlaying]; [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
 - (void)stop { self.scheduleGeneration+=1; if(self.player){[self.player stop];self.playing=NO;} self.position=0; self.playStartedAt=0; [self updateNowPlaying]; }
+- (void)unload {
+    self.nowPlayingTitle=nil;
+    self.wasPlayingBeforeInterruption=NO;
+    [self stop];
+    self.file=nil;
+    self.url=nil;
+    self.duration=0;
+    [self setEightDEnabled:NO period:self.eightDPeriod];
+    [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
+}
 - (void)apply:(TrackSettings*)s {
     if(self.playing){ self.position=[self currentTime]; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate; }
     self.currentSpeed=s.speed; self.timePitch.rate=s.speed; self.timePitch.pitch=s.pitch; self.currentReverbPreset=s.reverbPreset; [self.reverb loadFactoryPreset:SRReverbPreset(s.reverbPreset)]; self.reverb.wetDryMix=s.reverb; self.eq.bands[0].gain=s.bass; [self setEightDEnabled:s.eightDEnabled period:s.eightDPeriod]; [self updateNowPlaying];
@@ -266,21 +299,24 @@ static NSString *MelodiaArtist(NSURL *url);
 @property (nonatomic, strong) UIScrollView *preferencesScroll;
 @end
 
-@interface LibraryVC : UIViewController <UITableViewDataSource,UITableViewDelegate,UIDocumentPickerDelegate,UISearchBarDelegate>
+@interface LibraryVC : UIViewController <UITableViewDataSource,UITableViewDelegate,UIDocumentPickerDelegate,UISearchBarDelegate,MPMediaPickerControllerDelegate>
 @property (nonatomic, strong) NSMutableArray<NSURL*> *tracks;
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) AudioController *audio;
-@property (nonatomic, strong) UIButton *nowPlayingButton;
+@property (nonatomic, strong) UIButton *modeButton, *selectButton, *deleteButton;
+@property (nonatomic, strong) UILabel *selectionCountLabel;
+@property (nonatomic, strong) NSMutableSet<NSURL*> *selectedTracks;
 @property (nonatomic, strong) UIVisualEffectView *glassDock;
 @property (nonatomic, strong) NSMutableArray<UIButton*> *dockButtons;
 @property (nonatomic, strong) UIButton *miniPlayer, *miniPlay;
 @property (nonatomic, strong) UIImageView *miniArtwork;
 @property (nonatomic, strong) UILabel *miniTitleLabel,*miniArtistLabel;
-@property (nonatomic, strong) UISegmentedControl *libraryMode;
 @property (nonatomic, copy) NSString *activeMode;
 @property (nonatomic, strong) UISearchBar *searchBar;
 @property (nonatomic, strong) NSArray<NSURL*> *visibleTracks;
 @property BOOL shuffleEnabled;
+@property BOOL importing;
+@property BOOL selectingTracks;
 @property NSInteger repeatMode;
 - (TrackSettings*)settingsFor:(NSURL*)u;
 - (void)saveSettings:(TrackSettings*)s forURL:(NSURL*)u;
@@ -288,6 +324,7 @@ static NSString *MelodiaArtist(NSURL *url);
 - (void)playTrackURL:(NSURL*)u;
 - (NSInteger)nextIndexFrom:(NSInteger)i;
 - (NSInteger)previousIndexFrom:(NSInteger)i;
+- (UIMenu*)importMenu;
 @end
 
 static UIImage *MelodiaArtwork(NSURL *url) {
@@ -319,6 +356,10 @@ static UIImage *MelodiaPlaceholder(void) {
 }
 
 static UILabel *Label(NSString *text, CGFloat size, UIFontWeight weight){ UILabel*l=[UILabel new];l.text=text;l.textColor=UIColor.whiteColor;l.font=[UIFont systemFontOfSize:size weight:weight];l.translatesAutoresizingMaskIntoConstraints=NO;return l; }
+static void ScaleLabel(UILabel *label, UIFontTextStyle style) {
+    label.font=[[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:label.font];
+    label.adjustsFontForContentSizeCategory=YES;
+}
 static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:title forState:UIControlStateNormal];[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];b.backgroundColor=CARD();b.layer.cornerRadius=18;b.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];b.translatesAutoresizingMaskIntoConstraints=NO;return b; }
 
 @implementation SettingsVC
@@ -408,9 +449,38 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.shuffleEnabled=[NSUserDefaults.standardUserDefaults boolForKey:@"playback.shuffle"]; self.repeatMode=[NSUserDefaults.standardUserDefaults integerForKey:@"playback.repeatMode"];
     
     UILabel *library=Label(@"Library",34,UIFontWeightBold); [self.view addSubview:library];
-    self.nowPlayingButton=Button(@"Now Playing"); self.nowPlayingButton.titleLabel.font=[UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]; self.nowPlayingButton.hidden=YES; [self.nowPlayingButton addTarget:self action:@selector(openNowPlaying) forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:self.nowPlayingButton];
+    self.selectedTracks=[NSMutableSet set];
+    self.modeButton=[UIButton buttonWithType:UIButtonTypeSystem];
+    [self.modeButton setTitle:@"Songs  ⌄" forState:UIControlStateNormal];
+    self.modeButton.showsMenuAsPrimaryAction=YES;
+    self.modeButton.tintColor=UIColor.whiteColor;
+    self.selectButton=[UIButton buttonWithType:UIButtonTypeSystem];
+    [self.selectButton addTarget:self action:@selector(toggleSelection) forControlEvents:UIControlEventTouchUpInside];
+    self.deleteButton=[UIButton buttonWithType:UIButtonTypeSystem];
+    [self.deleteButton setTitle:@"Delete" forState:UIControlStateNormal];
+    self.deleteButton.tintColor=UIColor.systemRedColor;
+    [self.deleteButton addTarget:self action:@selector(confirmDeletion) forControlEvents:UIControlEventTouchUpInside];
+    self.selectionCountLabel=Label(@"",15,UIFontWeightSemibold);
+    UIStackView *libraryActions=[[UIStackView alloc] initWithArrangedSubviews:@[
+        self.modeButton,self.selectionCountLabel,[UIView new],self.deleteButton,self.selectButton
+    ]];
+    libraryActions.alignment=UIStackViewAlignmentCenter;
+    libraryActions.spacing=16;
+    libraryActions.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:libraryActions];
     self.table=[[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain]; self.table.backgroundColor=UIColor.clearColor; self.table.separatorColor=[UIColor colorWithWhite:.16 alpha:1]; self.table.rowHeight=62; self.table.dataSource=self; self.table.delegate=self; self.table.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:self.table];
-    [NSLayoutConstraint activateConstraints:@[[library.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:24],[library.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],[self.nowPlayingButton.centerYAnchor constraintEqualToAnchor:library.centerYAnchor],[self.nowPlayingButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],[self.nowPlayingButton.widthAnchor constraintGreaterThanOrEqualToConstant:108],[self.nowPlayingButton.heightAnchor constraintEqualToConstant:34],[self.table.topAnchor constraintEqualToAnchor:library.bottomAnchor constant:10],[self.table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:18],[self.table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-18],[self.table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]]];
+    [NSLayoutConstraint activateConstraints:@[
+        [library.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:20],
+        [library.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24],
+        [libraryActions.topAnchor constraintEqualToAnchor:library.bottomAnchor constant:2],
+        [libraryActions.leadingAnchor constraintEqualToAnchor:library.leadingAnchor],
+        [libraryActions.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24],
+        [libraryActions.heightAnchor constraintEqualToConstant:44],
+        [self.table.topAnchor constraintEqualToAnchor:libraryActions.bottomAnchor],
+        [self.table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:18],
+        [self.table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-18],
+        [self.table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
+    ]];
     // Floating translucent controls are separate from the original audio engine.
     // Prefer Apple's native glass effect when the installed iOS SDK/runtime supports it.
     // Use a standard system material on older iOS versions.
@@ -438,7 +508,12 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [tab setTitleColor:tab.tintColor forState:UIControlStateNormal];
         tab.contentHorizontalAlignment=UIControlContentHorizontalAlignmentCenter;
         tab.imageView.contentMode=UIViewContentModeScaleAspectFit;
-        [tab addTarget:self action:@selector(dockTapped:) forControlEvents:UIControlEventTouchUpInside];
+        if(j==1){
+            tab.menu=[self importMenu];
+            tab.showsMenuAsPrimaryAction=YES;
+        }else{
+            [tab addTarget:self action:@selector(dockTapped:) forControlEvents:UIControlEventTouchUpInside];
+        }
         [tabs addArrangedSubview:tab];
         [self.dockButtons addObject:tab];
     }
@@ -453,16 +528,31 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.miniArtwork.contentMode=UIViewContentModeScaleAspectFill; self.miniArtwork.clipsToBounds=YES;
     self.miniArtwork.layer.cornerRadius=11; self.miniArtwork.hidden=YES;
     [self.view addSubview:self.miniArtwork];
-    self.miniTitleLabel=Label(@"",14,UIFontWeightSemibold); self.miniTitleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
-    self.miniArtistLabel=Label(@"",11,UIFontWeightRegular); self.miniArtistLabel.textColor=SUBTLE();
-    [self.view addSubview:self.miniTitleLabel]; [self.view addSubview:self.miniArtistLabel];
+    self.miniTitleLabel=Label(@"",17,UIFontWeightSemibold);
+    self.miniArtistLabel=Label(@"",14,UIFontWeightMedium);
+    self.miniArtistLabel.textColor=[UIColor colorWithWhite:.81 alpha:1];
+    for (UILabel *label in @[self.miniTitleLabel,self.miniArtistLabel]) {
+        label.lineBreakMode=NSLineBreakByTruncatingTail;
+        [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    }
+    ScaleLabel(self.miniTitleLabel,UIFontTextStyleBody);
+    ScaleLabel(self.miniArtistLabel,UIFontTextStyleSubheadline);
+    UIStackView *miniLabels=[[UIStackView alloc] initWithArrangedSubviews:@[self.miniTitleLabel,self.miniArtistLabel]];
+    miniLabels.axis=UILayoutConstraintAxisVertical;
+    miniLabels.spacing=2;
+    miniLabels.userInteractionEnabled=NO;
+    miniLabels.translatesAutoresizingMaskIntoConstraints=NO;
+    [self.view addSubview:miniLabels];
+    NSLayoutConstraint *miniHeight=[self.miniPlayer.heightAnchor constraintEqualToConstant:64];
+    miniHeight.priority=UILayoutPriorityDefaultLow;
     [NSLayoutConstraint activateConstraints:@[
-        [self.miniTitleLabel.leadingAnchor constraintEqualToAnchor:self.miniArtwork.trailingAnchor constant:12],
-        [self.miniTitleLabel.trailingAnchor constraintEqualToAnchor:self.miniPlayer.trailingAnchor constant:-62],
-        [self.miniTitleLabel.bottomAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor constant:-1],
-        [self.miniArtistLabel.leadingAnchor constraintEqualToAnchor:self.miniTitleLabel.leadingAnchor],
-        [self.miniArtistLabel.trailingAnchor constraintEqualToAnchor:self.miniTitleLabel.trailingAnchor],
-        [self.miniArtistLabel.topAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor constant:2]]];
+        [miniLabels.leadingAnchor constraintEqualToAnchor:self.miniArtwork.trailingAnchor constant:12],
+        [miniLabels.trailingAnchor constraintEqualToAnchor:self.miniPlayer.trailingAnchor constant:-62],
+        [miniLabels.centerYAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor],
+        [miniLabels.topAnchor constraintGreaterThanOrEqualToAnchor:self.miniPlayer.topAnchor constant:7],
+        [miniLabels.bottomAnchor constraintLessThanOrEqualToAnchor:self.miniPlayer.bottomAnchor constant:-7],
+        miniHeight
+    ]];
     UITapGestureRecognizer *artTap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openNowPlaying)];
     self.miniArtwork.userInteractionEnabled=YES; [self.miniArtwork addGestureRecognizer:artTap];
     self.miniPlay=[UIButton buttonWithType:UIButtonTypeSystem];self.miniPlay.translatesAutoresizingMaskIntoConstraints=NO;
@@ -486,7 +576,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.miniPlayer.leadingAnchor constraintEqualToAnchor:self.glassDock.leadingAnchor],
         [self.miniPlayer.trailingAnchor constraintEqualToAnchor:self.glassDock.trailingAnchor],
         [self.miniPlayer.bottomAnchor constraintEqualToAnchor:self.glassDock.topAnchor constant:-9],
-        [self.miniPlayer.heightAnchor constraintEqualToConstant:58],
+        [self.miniPlayer.heightAnchor constraintGreaterThanOrEqualToConstant:64],
         [self.miniArtwork.leadingAnchor constraintEqualToAnchor:self.miniPlayer.leadingAnchor constant:9],
         [self.miniArtwork.centerYAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor],
         [self.miniArtwork.widthAnchor constraintEqualToConstant:42],
@@ -500,33 +590,35 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.searchBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
         [self.searchBar.heightAnchor constraintEqualToConstant:48]
     ]];
-    self.table.contentInset=UIEdgeInsetsMake(0,0,156,0);
-    self.table.scrollIndicatorInsets=UIEdgeInsetsMake(0,0,156,0);
     self.activeMode=@"Songs";
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(libraryPreferencesChanged) name:MelodiaLibraryChanged object:nil];
-    UIButton *modeButton=[UIButton buttonWithType:UIButtonTypeSystem]; modeButton.translatesAutoresizingMaskIntoConstraints=NO;
-    [modeButton setTitle:@"Songs  ⌄" forState:UIControlStateNormal]; modeButton.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-    modeButton.tintColor=UIColor.whiteColor; [modeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    modeButton.showsMenuAsPrimaryAction=YES; self.libraryMode=nil;
-    [self.view addSubview:modeButton];
-    [NSLayoutConstraint activateConstraints:@[[modeButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-22],[modeButton.centerYAnchor constraintEqualToAnchor:library.centerYAnchor]]];
-    objc_setAssociatedObject(self,@selector(updateLibraryMenu),modeButton,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self updateLibraryMenu];
     [self reloadTracks]; [self updateNowPlayingButton]; [self updateDockAccent];
 }
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *overlay=self.miniPlayer.hidden?self.glassDock:self.miniPlayer;
+    CGFloat covered=CGRectGetMaxY(self.table.frame)-CGRectGetMinY(overlay.frame);
+    CGFloat bottom=MAX(0,covered-self.view.safeAreaInsets.bottom)+8;
+    self.table.contentInset=UIEdgeInsetsMake(0,0,bottom,0);
+    self.table.verticalScrollIndicatorInsets=UIEdgeInsetsMake(0,0,bottom,0);
+}
 - (void)libraryPreferencesChanged { [self updateLibraryMenu]; [self reloadTracks]; }
 - (void)updateLibraryMenu {
-    UIButton *button=objc_getAssociatedObject(self,@selector(updateLibraryMenu)); if(!button)return;
+    __block LibraryVC *library=self;
     NSMutableArray *items=[NSMutableArray new];
     for(NSString *name in MelodiaSections()) {
         if(!MelodiaSectionEnabled(name))continue;
         UIAction *action=[UIAction actionWithTitle:name image:nil identifier:nil handler:^(__kindof UIAction *a) {
-            self.activeMode=name; [button setTitle:[name stringByAppendingString:@"  ⌄"] forState:UIControlStateNormal]; [self filterTracks];
+            library.activeMode=name;
+            [library.modeButton setTitle:[name stringByAppendingString:@"  ⌄"] forState:UIControlStateNormal];
+            [library updateLibraryMenu];
+            [library filterTracks];
         }];
         if([name isEqualToString:self.activeMode])action.state=UIMenuElementStateOn;
         [items addObject:action];
     }
-    button.menu=[UIMenu menuWithTitle:@"Library" children:items];
+    self.modeButton.menu=[UIMenu menuWithTitle:@"Library" children:items];
 }
 - (void)updateDockAccent {
     for(NSInteger j=0;j<(NSInteger)self.dockButtons.count;j++){
@@ -536,16 +628,19 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [b setTitleColor:color forState:UIControlStateNormal];
     }
 }
-- (void)updateNowPlayingButton { self.nowPlayingButton.hidden=YES;
+- (void)updateNowPlayingButton {
     BOOL active=(self.audio.file!=nil);self.miniPlayer.hidden=!active;self.miniPlay.hidden=!active;self.miniArtwork.hidden=!active;self.miniTitleLabel.hidden=!active;self.miniArtistLabel.hidden=!active;
     if(self.audio.url){ NSString*t=self.audio.url.lastPathComponent.stringByDeletingPathExtension;
         [self.miniPlayer setTitle:@"" forState:UIControlStateNormal]; self.miniTitleLabel.text=t; self.miniArtistLabel.text=MelodiaArtist(self.audio.url); self.miniArtwork.image=MelodiaArtwork(self.audio.url)?:MelodiaPlaceholder();
+        self.miniPlayer.accessibilityLabel=[NSString stringWithFormat:@"Now playing: %@, %@",t,self.miniArtistLabel.text];
         [self.miniPlay setImage:[UIImage systemImageNamed:(self.audio.playing?@"pause.fill":@"play.fill")] forState:UIControlStateNormal];
+        self.miniPlay.accessibilityLabel=self.audio.playing?@"Pause":@"Play";
     }
+    [self.view setNeedsLayout];
 }
 - (void)toggleMiniPlayback { if(self.audio.file){[self.audio playPause];[self updateNowPlayingButton];} }
 - (void)dockTapped:(UIButton*)b { switch(b.tag-500){case 0:self.searchBar.hidden=YES;self.searchBar.text=@"";[self filterTracks];break;
-    case 1:[self importAudio];break;case 2:[self openSearch];break;
+    case 2:[self openSearch];break;
     case 3:[self openSettings];break;} }
 - (void)openSearch {
     UIViewController *searchPage=[UIViewController new]; searchPage.view.backgroundColor=BG();
@@ -587,9 +682,10 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     }];
     self.table.sectionIndexColor=ACCENT();
     [self.table reloadData];
+    [self updateSelectionControls];
 }
 - (NSArray<NSString*>*)sectionIndexTitlesForTableView:(UITableView*)tableView {
-    if(tableView!=self.table || ![self.activeMode isEqualToString:@"Songs"] || [NSUserDefaults.standardUserDefaults integerForKey:@"library.sort"]==2)return nil;
+    if(tableView!=self.table || self.selectingTracks || ![self.activeMode isEqualToString:@"Songs"] || [NSUserDefaults.standardUserDefaults integerForKey:@"library.sort"]==2)return nil;
     return @[@"A",@"B",@"C",@"D",@"E",@"F",@"G",@"H",@"I",@"J",@"K",@"L",@"M",@"N",@"O",@"P",@"Q",@"R",@"S",@"T",@"U",@"V",@"W",@"X",@"Y",@"Z",@"#"];
 }
 - (NSInteger)tableView:(UITableView*)tableView sectionForSectionIndexTitle:(NSString*)title atIndex:(NSInteger)index {
@@ -612,22 +708,310 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 - (void)openNowPlaying { if(!self.audio.url)return; PlayerVC*p=[PlayerVC new]; p.trackURL=self.audio.url; p.library=self; p.audio=self.audio; [self.navigationController pushViewController:p animated:YES]; }
 - (void)openSettings { SettingsVC*s=[SettingsVC new]; [self.navigationController pushViewController:s animated:YES]; }
 - (NSURL*)libraryDir { NSURL*d=[[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject]; d=[d URLByAppendingPathComponent:@"S&R Library" isDirectory:YES]; [[NSFileManager defaultManager] createDirectoryAtURL:d withIntermediateDirectories:YES attributes:nil error:nil]; return d; }
-- (void)reloadTracks { [self.tracks removeAllObjects]; NSArray *a=[[NSFileManager defaultManager] contentsOfDirectoryAtURL:[self libraryDir] includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]; for(NSURL*u in a){ if([@[@"mp3",@"m4a",@"wav",@"aac",@"aif",@"aiff",@"caf"] containsObject:u.pathExtension.lowercaseString]) [self.tracks addObject:u]; } [self.tracks sortUsingComparator:^NSComparisonResult(NSURL*a,NSURL*b){return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];}]; [self filterTracks]; }
-- (void)importAudio { UIDocumentPickerViewController*p=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeAudio] asCopy:YES]; p.delegate=self; p.allowsMultipleSelection=YES; [self presentViewController:p animated:YES completion:nil]; }
-- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls { for(NSURL*u in urls){ BOOL scoped=[u startAccessingSecurityScopedResource]; NSString *name=u.lastPathComponent; NSURL*dst=[[self libraryDir] URLByAppendingPathComponent:name]; NSInteger n=2; while([[NSFileManager defaultManager] fileExistsAtPath:dst.path]){ NSString*base=[name stringByDeletingPathExtension];NSString*ext=name.pathExtension;dst=[[self libraryDir] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %ld.%@",base,(long)n++,ext]];} [[NSFileManager defaultManager] copyItemAtURL:u toURL:dst error:nil]; if(scoped)[u stopAccessingSecurityScopedResource]; } [self reloadTracks]; }
+- (void)reloadTracks {
+    NSArray *urls=[NSFileManager.defaultManager contentsOfDirectoryAtURL:[self libraryDir]
+        includingPropertiesForKeys:@[NSURLIsRegularFileKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
+    [self.tracks removeAllObjects];
+    for (NSURL *url in urls) {
+        NSNumber *regular=nil;
+        if(MelodiaIsAudioFile(url) && [url getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil] && regular.boolValue)
+            [self.tracks addObject:url];
+    }
+    [self.tracks sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedCaseInsensitiveCompare:b.lastPathComponent];
+    }];
+    [self.selectedTracks intersectSet:[NSSet setWithArray:self.tracks]];
+    [self filterTracks];
+}
+- (UIMenu*)importMenu {
+    __block LibraryVC *library=self;
+    UIAction *files=[UIAction actionWithTitle:@"Audio Files" image:[UIImage systemImageNamed:@"doc"] identifier:nil handler:^(__kindof UIAction *action) {
+        [library openFilesPickerForFolder:NO];
+    }];
+    UIAction *folder=[UIAction actionWithTitle:@"Music Folder" image:[UIImage systemImageNamed:@"folder"] identifier:nil handler:^(__kindof UIAction *action) {
+        [library openFilesPickerForFolder:YES];
+    }];
+    UIAction *music=[UIAction actionWithTitle:@"Music Library" image:[UIImage systemImageNamed:@"music.note.list"] identifier:nil handler:^(__kindof UIAction *action) {
+        [library openMusicPicker];
+    }];
+    return [UIMenu menuWithTitle:@"Import" children:@[files,folder,music]];
+}
+- (void)openFilesPickerForFolder:(BOOL)folder {
+    UTType *type=folder?UTTypeFolder:UTTypeAudio;
+    UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[type] asCopy:!folder];
+    picker.delegate=self;
+    picker.allowsMultipleSelection=!folder;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)showLibraryMessage:(NSString*)title text:(NSString*)message {
+    UIViewController *presenter=self.navigationController.topViewController ?: self;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    id<UIViewControllerTransitionCoordinator> transition=presenter.presentedViewController.transitionCoordinator;
+    if(presenter.presentedViewController.isBeingDismissed && transition) {
+        if([transition animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            [presenter presentViewController:alert animated:YES completion:nil];
+        }]) return;
+    }
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+- (void)finishImportWithCount:(NSUInteger)imported failed:(NSUInteger)failed emptyMessage:(NSString*)emptyMessage {
+    self.importing=NO;
+    if(imported && MelodiaSectionEnabled(@"Songs")) {
+        self.activeMode=@"Songs";
+        self.searchBar.text=@"";
+        [self.modeButton setTitle:@"Songs  ⌄" forState:UIControlStateNormal];
+        [self updateLibraryMenu];
+    }
+    [self reloadTracks];
+    if(failed) {
+        NSString *message=[NSString stringWithFormat:@"Imported: %lu. Could not import: %lu. %@",(unsigned long)imported,(unsigned long)failed,emptyMessage];
+        [self showLibraryMessage:@"Import Finished" text:message];
+    }else if(!imported){
+        [self showLibraryMessage:@"No Songs Imported" text:emptyMessage];
+    }
+}
+- (void)documentPicker:(UIDocumentPickerViewController*)picker didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    if(!urls.count || self.importing) return;
+    self.importing=YES;
+    [self updateSelectionControls];
+    BOOL folder=!picker.allowsMultipleSelection;
+    NSURL *library=[self libraryDir];
+    NSString *libraryPath=library.URLByResolvingSymlinksInPath.path;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        NSUInteger imported=0;
+        __block NSUInteger failed=0;
+        for (NSURL *url in urls) {
+            BOOL scoped=[url startAccessingSecurityScopedResource];
+            NSMutableArray<NSURL*> *sources=[NSMutableArray array];
+            if(folder && ![url.URLByResolvingSymlinksInPath.path isEqualToString:libraryPath]) {
+                NSFileCoordinator *coordinator=[[[NSFileCoordinator alloc] initWithFilePresenter:nil] autorelease];
+                NSError *error=nil;
+                [coordinator coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges error:&error byAccessor:^(NSURL *directory) {
+                    NSArray *keys=@[NSURLIsRegularFileKey,NSURLIsDirectoryKey,NSURLIsSymbolicLinkKey];
+                    NSDirectoryEnumerator *entries=[NSFileManager.defaultManager enumeratorAtURL:directory includingPropertiesForKeys:keys
+                        options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
+                        errorHandler:^BOOL(NSURL *item, NSError *itemError) { failed++; return YES; }];
+                    for (NSURL *item in entries) {
+                        NSDictionary *values=[item resourceValuesForKeys:keys error:nil];
+                        BOOL localLibrary=[values[NSURLIsDirectoryKey] boolValue] && [item.URLByResolvingSymlinksInPath.path isEqualToString:libraryPath];
+                        if(localLibrary || [values[NSURLIsSymbolicLinkKey] boolValue]) {
+                            [entries skipDescendants];
+                        }else if(MelodiaIsAudioFile(item) && [values[NSURLIsRegularFileKey] boolValue]){
+                            [sources addObject:item];
+                        }
+                    }
+                }];
+                if(error) failed++;
+            }else if(!folder && MelodiaIsAudioFile(url)) {
+                [sources addObject:url];
+            }else if(!folder){
+                failed++;
+            }
+            for (NSURL *source in sources) {
+                @autoreleasepool {
+                    NSFileCoordinator *coordinator=[[[NSFileCoordinator alloc] initWithFilePresenter:nil] autorelease];
+                    __block BOOL copied=NO;
+                    [coordinator coordinateReadingItemAtURL:source options:NSFileCoordinatorReadingWithoutChanges error:nil byAccessor:^(NSURL *readable) {
+                        copied=MelodiaCopyTrack(readable,library,source.lastPathComponent);
+                    }];
+                    if(copied) imported++; else failed++;
+                }
+            }
+            if(scoped) [url stopAccessingSecurityScopedResource];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishImportWithCount:imported failed:failed emptyMessage:@"Choose readable MP3, M4A, WAV, AAC, AIFF, CAF or FLAC files."];
+        });
+    });
+}
+- (void)openMusicPicker {
+    [MPMediaLibrary requestAuthorization:^(MPMediaLibraryAuthorizationStatus status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if(status!=MPMediaLibraryAuthorizationStatusAuthorized) {
+                [self showLibraryMessage:@"Music Library Access" text:@"Allow Media & Apple Music access for Melodia in Settings to import songs."];
+                return;
+            }
+            MPMediaPickerController *picker=[[MPMediaPickerController alloc] initWithMediaTypes:MPMediaTypeMusic];
+            picker.delegate=self;
+            picker.allowsPickingMultipleItems=YES;
+            picker.showsCloudItems=NO;
+            picker.showsItemsWithProtectedAssets=NO;
+            picker.prompt=@"Choose downloaded songs without DRM";
+            [self presentViewController:picker animated:YES completion:nil];
+        });
+    }];
+}
+- (void)mediaPickerDidCancel:(MPMediaPickerController*)picker {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)mediaPicker:(MPMediaPickerController*)picker didPickMediaItems:(MPMediaItemCollection*)collection {
+    [picker dismissViewControllerAnimated:YES completion:^{
+        if(!collection.items.count || self.importing) return;
+        self.importing=YES;
+        [self updateSelectionControls];
+        NSURL *library=[self libraryDir];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+            [self exportMusicItems:collection.items index:0 imported:0 library:library];
+        });
+    }];
+}
+- (void)exportMusicItems:(NSArray<MPMediaItem*>*)items index:(NSUInteger)index imported:(NSUInteger)imported library:(NSURL*)library {
+    // Export one track at a time to keep memory and temporary disk usage bounded.
+    while(index<items.count) {
+        MPMediaItem *item=items[index++];
+        NSURL *source=item.assetURL;
+        if(!source || item.hasProtectedAsset || item.isCloudItem) continue;
+        AVURLAsset *asset=[AVURLAsset URLAssetWithURL:source options:nil];
+        if(asset.hasProtectedContent) continue;
+        AVAssetExportSession *exporter=[AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetAppleM4A];
+        if(![exporter.supportedFileTypes containsObject:AVFileTypeAppleM4A]) continue;
+
+        NSString *title=item.title.length?item.title:@"Song";
+        NSArray *parts=[title componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/:\r\n"]];
+        NSString *name=[[parts componentsJoinedByString:@" "] stringByTrimmingCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:@" ."]];
+        NSString *filename=[(name.length?name:@"Song") stringByAppendingPathExtension:@"m4a"];
+        NSString *temporaryName=[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"];
+        NSURL *temporary=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:temporaryName]];
+        exporter.outputURL=temporary;
+        exporter.outputFileType=AVFileTypeAppleM4A;
+        [exporter exportAsynchronouslyWithCompletionHandler:^{
+            BOOL copied=exporter.status==AVAssetExportSessionStatusCompleted && MelodiaCopyTrack(temporary,library,filename);
+            [NSFileManager.defaultManager removeItemAtURL:temporary error:nil];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                [self exportMusicItems:items index:index imported:imported+(copied?1:0) library:library];
+            });
+        }];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self finishImportWithCount:imported failed:items.count-imported emptyMessage:@"Only downloaded, unprotected songs that iOS can export are available for editing."];
+    });
+}
 - (NSInteger)tableView:(UITableView*)t numberOfRowsInSection:(NSInteger)s{return self.visibleTracks.count;}
 - (UITableViewCell*)tableView:(UITableView*)t cellForRowAtIndexPath:(NSIndexPath*)i { UITableViewCell*c=[t dequeueReusableCellWithIdentifier:@"c"];if(!c)c=[[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"]; NSURL*u=self.visibleTracks[i.row];c.backgroundColor=UIColor.clearColor;c.textLabel.text=u.lastPathComponent.stringByDeletingPathExtension;c.textLabel.textColor=UIColor.whiteColor;c.textLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];c.detailTextLabel.text=MelodiaArtist(u);c.detailTextLabel.textColor=SUBTLE();c.accessoryType=UITableViewCellAccessoryNone;
     c.imageView.image=MelodiaArtwork(u)?:MelodiaPlaceholder();
     c.imageView.layer.cornerRadius=7;c.imageView.layer.masksToBounds=YES;
     c.imageView.contentMode=UIViewContentModeScaleAspectFill;
+    [self updateSelectionIndicatorForCell:c track:u];
     return c; }
-- (void)tableView:(UITableView*)t didSelectRowAtIndexPath:(NSIndexPath*)i { [t deselectRowAtIndexPath:i animated:YES]; NSURL *u=self.visibleTracks[i.row]; if(![self.audio.url isEqual:u]) [self playTrackURL:u]; else if(!self.audio.playing)[self.audio playPause]; [self updateNowPlayingButton]; }
+- (void)tableView:(UITableView*)table didSelectRowAtIndexPath:(NSIndexPath*)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    NSURL *url=self.visibleTracks[path.row];
+    if(self.selectingTracks) {
+        if([self.selectedTracks containsObject:url]) [self.selectedTracks removeObject:url];
+        else [self.selectedTracks addObject:url];
+        [self updateSelectionIndicatorForCell:[table cellForRowAtIndexPath:path] track:url];
+        [self updateSelectionControls];
+        return;
+    }
+    if(![self.audio.url isEqual:url]) [self playTrackURL:url];
+    else if(!self.audio.playing) [self.audio playPause];
+    [self updateNowPlayingButton];
+}
+- (void)updateSelectionIndicatorForCell:(UITableViewCell*)cell track:(NSURL*)url {
+    BOOL selected=self.selectingTracks && [self.selectedTracks containsObject:url];
+    cell.accessibilityTraits=selected?(cell.accessibilityTraits | UIAccessibilityTraitSelected):
+        (cell.accessibilityTraits & ~UIAccessibilityTraitSelected);
+    if(!self.selectingTracks) {
+        cell.accessoryView=nil;
+        return;
+    }
+    UIImage *symbol=[UIImage systemImageNamed:selected?@"checkmark.circle.fill":@"circle"];
+    UIImageView *indicator=[[[UIImageView alloc] initWithImage:symbol] autorelease];
+    indicator.frame=CGRectMake(0,0,24,24);
+    indicator.contentMode=UIViewContentModeScaleAspectFit;
+    indicator.tintColor=selected?ACCENT():[UIColor colorWithWhite:.68 alpha:1];
+    cell.accessoryView=indicator;
+}
+- (void)updateSelectionControls {
+    BOOL selecting=self.selectingTracks;
+    self.modeButton.hidden=selecting;
+    self.selectionCountLabel.hidden=!selecting;
+    self.selectionCountLabel.text=[NSString stringWithFormat:@"%lu selected",(unsigned long)self.selectedTracks.count];
+    self.deleteButton.hidden=!selecting;
+    self.deleteButton.enabled=self.selectedTracks.count>0;
+    [self.selectButton setTitle:selecting?@"Done":@"Select" forState:UIControlStateNormal];
+    self.selectButton.tintColor=ACCENT();
+    self.selectButton.enabled=selecting || (self.visibleTracks.count>0 && !self.importing);
+    self.dockButtons[1].enabled=!selecting && !self.importing;
+    self.dockButtons[2].enabled=!selecting;
+}
+- (void)toggleSelection {
+    if(!self.selectingTracks && (!self.visibleTracks.count || self.importing)) return;
+    self.selectingTracks=!self.selectingTracks;
+    [self.selectedTracks removeAllObjects];
+    [self updateSelectionControls];
+    [self.table reloadData];
+}
+- (void)selectStartingWithTrack:(NSURL*)url {
+    if(self.importing || ![self.visibleTracks containsObject:url]) return;
+    self.selectingTracks=YES;
+    [self.selectedTracks addObject:url];
+    [self updateSelectionControls];
+    [self.table reloadData];
+}
 - (NSString*)keyFor:(NSURL*)u{return [@"settings." stringByAppendingString:u.lastPathComponent];}
 - (TrackSettings*)settingsFor:(NSURL*)u { NSDictionary*d=[[NSUserDefaults standardUserDefaults] dictionaryForKey:[self keyFor:u]];TrackSettings*s=[TrackSettings new];s.speed=d?[d[@"speed"] floatValue]:1;s.pitch=d?[d[@"pitch"] floatValue]:0;s.reverb=d?[d[@"reverb"] floatValue]:0;s.bass=d?[d[@"bass"] floatValue]:0;s.reverbPreset=d[@"reverbPreset"]?[d[@"reverbPreset"] integerValue]:0;s.eightDEnabled=d[@"eightD"]?[d[@"eightD"] boolValue]:NO;s.eightDPeriod=d[@"eightDPeriod"]?[d[@"eightDPeriod"] floatValue]:7.0f;return s; }
 - (void)saveSettings:(TrackSettings*)s forURL:(NSURL*)u { [[NSUserDefaults standardUserDefaults] setObject:@{@"speed":@(s.speed),@"pitch":@(s.pitch),@"reverb":@(s.reverb),@"bass":@(s.bass),@"reverbPreset":@(s.reverbPreset),@"eightD":@(s.eightDEnabled),@"eightDPeriod":@(s.eightDPeriod)} forKey:[self keyFor:u]]; }
-- (void)deleteTrackAt:(NSIndexPath*)i { if(i.row>=self.visibleTracks.count)return; NSURL*u=self.visibleTracks[i.row]; if([self.audio.url.path isEqualToString:u.path]) [self.audio stop]; [[NSFileManager defaultManager] removeItemAtURL:u error:nil]; [[NSUserDefaults standardUserDefaults] removeObjectForKey:[self keyFor:u]]; [self.tracks removeObject:u]; [self filterTracks]; }
-- (UISwipeActionsConfiguration*)tableView:(UITableView*)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)indexPath { __block LibraryVC *me=self; UIContextualAction*d=[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete" handler:^(UIContextualAction *a,UIView *v,void(^done)(BOOL)){[me deleteTrackAt:indexPath];done(YES);}]; return [UISwipeActionsConfiguration configurationWithActions:@[d]]; }
-- (UIContextMenuConfiguration*)tableView:(UITableView*)tableView contextMenuConfigurationForRowAtIndexPath:(NSIndexPath*)indexPath point:(CGPoint)point API_AVAILABLE(ios(13.0)) { __block LibraryVC *me=self; return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement*> *suggested){ UIAction*d=[UIAction actionWithTitle:@"Delete" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(__kindof UIAction *action){[me deleteTrackAt:indexPath];}]; d.attributes=UIMenuElementAttributesDestructive; return [UIMenu menuWithTitle:@"" children:@[d]]; }]; }
+- (NSUInteger)deleteTracks:(NSArray<NSURL*>*)urls {
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSMutableArray *favorites=[[[defaults stringArrayForKey:@"favorites"] mutableCopy] autorelease];
+    NSUInteger removed=0;
+    for (NSURL *url in urls) {
+        if(![self.tracks containsObject:url] || ![NSFileManager.defaultManager removeItemAtURL:url error:nil]) continue;
+        if([self.audio.url.path isEqualToString:url.path]) [self.audio unload];
+        [defaults removeObjectForKey:[self keyFor:url]];
+        [favorites removeObject:url.lastPathComponent];
+        removed++;
+    }
+    if(favorites) [defaults setObject:favorites forKey:@"favorites"];
+    if(self.selectingTracks && removed==urls.count) self.selectingTracks=NO;
+    [self reloadTracks];
+    if(removed<urls.count) {
+        NSString *message=[NSString stringWithFormat:@"Could not delete %lu of %lu selected songs.",(unsigned long)(urls.count-removed),(unsigned long)urls.count];
+        [self showLibraryMessage:@"Deletion Incomplete" text:message];
+    }
+    return removed;
+}
+- (void)confirmDeletion {
+    NSArray<NSURL*> *selection=self.selectedTracks.allObjects;
+    if(!selection.count) return;
+    NSString *title=selection.count==1?@"Delete This Song?":
+        [NSString stringWithFormat:@"Delete %lu Songs?",(unsigned long)selection.count];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:title
+        message:@"The selected songs will be removed from Melodia." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self deleteTracks:selection];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (UISwipeActionsConfiguration*)tableView:(UITableView*)table trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath*)path {
+    if(self.selectingTracks) return nil;
+    NSURL *url=self.visibleTracks[path.row];
+    UIContextualAction *remove=[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete"
+        handler:^(UIContextualAction *action, UIView *view, void(^done)(BOOL)) {
+            done([self deleteTracks:@[url]]==1);
+        }];
+    return [UISwipeActionsConfiguration configurationWithActions:@[remove]];
+}
+- (UIContextMenuConfiguration*)tableView:(UITableView*)table contextMenuConfigurationForRowAtIndexPath:(NSIndexPath*)path point:(CGPoint)point {
+    if(self.selectingTracks) return nil;
+    NSURL *url=self.visibleTracks[path.row];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement*> *suggested) {
+        UIAction *select=[UIAction actionWithTitle:@"Select" image:[UIImage systemImageNamed:@"checkmark.circle"] identifier:nil handler:^(__kindof UIAction *action) {
+            [self selectStartingWithTrack:url];
+        }];
+        UIAction *remove=[UIAction actionWithTitle:@"Delete" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(__kindof UIAction *action) {
+            [self deleteTracks:@[url]];
+        }];
+        remove.attributes=UIMenuElementAttributesDestructive;
+        if(self.importing) select.attributes=UIMenuElementAttributesDisabled;
+        return [UIMenu menuWithTitle:@"" children:@[select,remove]];
+    }];
+}
 @end
 
 @implementation PlayerVC
@@ -659,9 +1043,12 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.coverView=[UIImageView new]; self.coverView.image=MelodiaArtwork(self.trackURL)?:MelodiaPlaceholder();
     self.coverView.contentMode=UIViewContentModeScaleAspectFill; self.coverView.clipsToBounds=YES;
     self.coverView.layer.cornerRadius=16; self.coverView.translatesAutoresizingMaskIntoConstraints=NO; [content addSubview:self.coverView];
-    self.titleLabel=Label(self.trackURL.lastPathComponent.stringByDeletingPathExtension,21,UIFontWeightBold);
+    self.titleLabel=Label(self.trackURL.lastPathComponent.stringByDeletingPathExtension,24,UIFontWeightBold);
+    ScaleLabel(self.titleLabel,UIFontTextStyleTitle2);
     self.titleLabel.numberOfLines=2; self.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail; [content addSubview:self.titleLabel];
-    self.artistLabel=Label(MelodiaArtist(self.trackURL),16,UIFontWeightMedium); self.artistLabel.textColor=[UIColor colorWithWhite:.80 alpha:1]; [content addSubview:self.artistLabel];
+    self.artistLabel=Label(MelodiaArtist(self.trackURL),17,UIFontWeightMedium);
+    ScaleLabel(self.artistLabel,UIFontTextStyleBody);
+    self.artistLabel.textColor=[UIColor colorWithWhite:.85 alpha:1]; [content addSubview:self.artistLabel];
     self.favoriteButton=[UIButton buttonWithType:UIButtonTypeSystem]; self.favoriteButton.translatesAutoresizingMaskIntoConstraints=NO;
     [self.favoriteButton addTarget:self action:@selector(toggleFavorite) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:self.favoriteButton]; [self refreshFavorite];
@@ -707,6 +1094,8 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 
     UILabel *hint=Label(@"Changes are previewed live. Save keeps your effects in Melodia. Export creates a new audio file without changing the original.",12.5,UIFontWeightRegular); hint.textColor=SUBTLE(); hint.numberOfLines=0; [content addSubview:hint];
 
+    NSLayoutConstraint *effectsBelowFold=[fileActions.topAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.bottomAnchor constant:34];
+    effectsBelowFold.priority=UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor], [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor], [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor], [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor], [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor], [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor], [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
@@ -719,7 +1108,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.artistLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
         [self.artistLabel.trailingAnchor constraintEqualToAnchor:self.titleLabel.trailingAnchor],
         [self.favoriteButton.centerYAnchor constraintEqualToAnchor:self.titleLabel.centerYAnchor],[self.favoriteButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-22],[self.favoriteButton.widthAnchor constraintEqualToConstant:42],[self.favoriteButton.heightAnchor constraintEqualToConstant:42],
-        [fileActions.topAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.bottomAnchor constant:34],
+        effectsBelowFold,
         [fileActions.topAnchor constraintGreaterThanOrEqualToAnchor:transport.bottomAnchor constant:85], [fileActions.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [fileActions.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [fileActions.heightAnchor constraintEqualToConstant:44],
         [presetsLabel.topAnchor constraintEqualToAnchor:fileActions.bottomAnchor constant:12], [presetsLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [presets.topAnchor constraintEqualToAnchor:presetsLabel.bottomAnchor constant:7], [presets.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:52], [presets.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-52], [presets.heightAnchor constraintEqualToConstant:34],
