@@ -356,10 +356,6 @@ static UIImage *MelodiaPlaceholder(void) {
 }
 
 static UILabel *Label(NSString *text, CGFloat size, UIFontWeight weight){ UILabel*l=[UILabel new];l.text=text;l.textColor=UIColor.whiteColor;l.font=[UIFont systemFontOfSize:size weight:weight];l.translatesAutoresizingMaskIntoConstraints=NO;return l; }
-static void ScaleLabel(UILabel *label, UIFontTextStyle style) {
-    label.font=[[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:label.font];
-    label.adjustsFontForContentSizeCategory=YES;
-}
 static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UIButtonTypeSystem];[b setTitle:title forState:UIControlStateNormal];[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];b.backgroundColor=CARD();b.layer.cornerRadius=18;b.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];b.translatesAutoresizingMaskIntoConstraints=NO;return b; }
 
 @implementation SettingsVC
@@ -496,16 +492,15 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [self.view addSubview:self.glassDock];
     UIStackView *tabs=[UIStackView new]; tabs.axis=UILayoutConstraintAxisHorizontal;tabs.distribution=UIStackViewDistributionFillEqually;tabs.translatesAutoresizingMaskIntoConstraints=NO;
     [self.glassDock.contentView addSubview:tabs];
-    NSArray *symbols=@[@"square.stack.fill",@"square.and.arrow.down",@"magnifyingglass",@"gearshape.fill"];
+    NSArray *symbols=@[@"square.stack.fill",@"tray.and.arrow.down",@"magnifyingglass",@"gearshape.fill"];
     NSArray *names=@[@"Library",@"Import",@"Search",@"Settings"];
+    UIImageSymbolConfiguration *dockIcons=[UIImageSymbolConfiguration configurationWithPointSize:25 weight:UIImageSymbolWeightMedium];
     self.dockButtons=[NSMutableArray new];
     for(NSInteger j=0;j<4;j++){
         UIButton *tab=[UIButton buttonWithType:UIButtonTypeSystem];tab.tag=500+j;
-        [tab setImage:[UIImage systemImageNamed:symbols[j]] forState:UIControlStateNormal];
-        [tab setTitle:[@"\n" stringByAppendingString:names[j]] forState:UIControlStateNormal];
-        tab.titleLabel.font=[UIFont systemFontOfSize:10 weight:UIFontWeightMedium];tab.titleLabel.numberOfLines=2;
-        tab.tintColor=j==0?ACCENT():UIColor.whiteColor;
-        [tab setTitleColor:tab.tintColor forState:UIControlStateNormal];
+        [tab setImage:[UIImage systemImageNamed:symbols[j] withConfiguration:dockIcons] forState:UIControlStateNormal];
+        tab.accessibilityLabel=names[j];
+        if(j==0) tab.accessibilityTraits |= UIAccessibilityTraitSelected;
         tab.contentHorizontalAlignment=UIControlContentHorizontalAlignmentCenter;
         tab.imageView.contentMode=UIViewContentModeScaleAspectFit;
         if(j==1){
@@ -528,31 +523,16 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.miniArtwork.contentMode=UIViewContentModeScaleAspectFill; self.miniArtwork.clipsToBounds=YES;
     self.miniArtwork.layer.cornerRadius=11; self.miniArtwork.hidden=YES;
     [self.view addSubview:self.miniArtwork];
-    self.miniTitleLabel=Label(@"",17,UIFontWeightSemibold);
-    self.miniArtistLabel=Label(@"",14,UIFontWeightMedium);
-    self.miniArtistLabel.textColor=[UIColor colorWithWhite:.81 alpha:1];
-    for (UILabel *label in @[self.miniTitleLabel,self.miniArtistLabel]) {
-        label.lineBreakMode=NSLineBreakByTruncatingTail;
-        [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    }
-    ScaleLabel(self.miniTitleLabel,UIFontTextStyleBody);
-    ScaleLabel(self.miniArtistLabel,UIFontTextStyleSubheadline);
-    UIStackView *miniLabels=[[UIStackView alloc] initWithArrangedSubviews:@[self.miniTitleLabel,self.miniArtistLabel]];
-    miniLabels.axis=UILayoutConstraintAxisVertical;
-    miniLabels.spacing=2;
-    miniLabels.userInteractionEnabled=NO;
-    miniLabels.translatesAutoresizingMaskIntoConstraints=NO;
-    [self.view addSubview:miniLabels];
-    NSLayoutConstraint *miniHeight=[self.miniPlayer.heightAnchor constraintEqualToConstant:64];
-    miniHeight.priority=UILayoutPriorityDefaultLow;
+    self.miniTitleLabel=Label(@"",14,UIFontWeightSemibold); self.miniTitleLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+    self.miniArtistLabel=Label(@"",11,UIFontWeightRegular); self.miniArtistLabel.textColor=SUBTLE();
+    [self.view addSubview:self.miniTitleLabel]; [self.view addSubview:self.miniArtistLabel];
     [NSLayoutConstraint activateConstraints:@[
-        [miniLabels.leadingAnchor constraintEqualToAnchor:self.miniArtwork.trailingAnchor constant:12],
-        [miniLabels.trailingAnchor constraintEqualToAnchor:self.miniPlayer.trailingAnchor constant:-62],
-        [miniLabels.centerYAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor],
-        [miniLabels.topAnchor constraintGreaterThanOrEqualToAnchor:self.miniPlayer.topAnchor constant:7],
-        [miniLabels.bottomAnchor constraintLessThanOrEqualToAnchor:self.miniPlayer.bottomAnchor constant:-7],
-        miniHeight
-    ]];
+        [self.miniTitleLabel.leadingAnchor constraintEqualToAnchor:self.miniArtwork.trailingAnchor constant:12],
+        [self.miniTitleLabel.trailingAnchor constraintEqualToAnchor:self.miniPlayer.trailingAnchor constant:-62],
+        [self.miniTitleLabel.bottomAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor constant:-1],
+        [self.miniArtistLabel.leadingAnchor constraintEqualToAnchor:self.miniTitleLabel.leadingAnchor],
+        [self.miniArtistLabel.trailingAnchor constraintEqualToAnchor:self.miniTitleLabel.trailingAnchor],
+        [self.miniArtistLabel.topAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor constant:2]]];
     UITapGestureRecognizer *artTap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openNowPlaying)];
     self.miniArtwork.userInteractionEnabled=YES; [self.miniArtwork addGestureRecognizer:artTap];
     self.miniPlay=[UIButton buttonWithType:UIButtonTypeSystem];self.miniPlay.translatesAutoresizingMaskIntoConstraints=NO;
@@ -576,7 +556,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.miniPlayer.leadingAnchor constraintEqualToAnchor:self.glassDock.leadingAnchor],
         [self.miniPlayer.trailingAnchor constraintEqualToAnchor:self.glassDock.trailingAnchor],
         [self.miniPlayer.bottomAnchor constraintEqualToAnchor:self.glassDock.topAnchor constant:-9],
-        [self.miniPlayer.heightAnchor constraintGreaterThanOrEqualToConstant:64],
+        [self.miniPlayer.heightAnchor constraintEqualToConstant:58],
         [self.miniArtwork.leadingAnchor constraintEqualToAnchor:self.miniPlayer.leadingAnchor constant:9],
         [self.miniArtwork.centerYAnchor constraintEqualToAnchor:self.miniPlayer.centerYAnchor],
         [self.miniArtwork.widthAnchor constraintEqualToConstant:42],
@@ -590,18 +570,12 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.searchBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-14],
         [self.searchBar.heightAnchor constraintEqualToConstant:48]
     ]];
+    self.table.contentInset=UIEdgeInsetsMake(0,0,156,0);
+    self.table.scrollIndicatorInsets=UIEdgeInsetsMake(0,0,156,0);
     self.activeMode=@"Songs";
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(libraryPreferencesChanged) name:MelodiaLibraryChanged object:nil];
     [self updateLibraryMenu];
     [self reloadTracks]; [self updateNowPlayingButton]; [self updateDockAccent];
-}
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    UIView *overlay=self.miniPlayer.hidden?self.glassDock:self.miniPlayer;
-    CGFloat covered=CGRectGetMaxY(self.table.frame)-CGRectGetMinY(overlay.frame);
-    CGFloat bottom=MAX(0,covered-self.view.safeAreaInsets.bottom)+8;
-    self.table.contentInset=UIEdgeInsetsMake(0,0,bottom,0);
-    self.table.verticalScrollIndicatorInsets=UIEdgeInsetsMake(0,0,bottom,0);
 }
 - (void)libraryPreferencesChanged { [self updateLibraryMenu]; [self reloadTracks]; }
 - (void)updateLibraryMenu {
@@ -625,18 +599,14 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         UIButton *b=self.dockButtons[j];
         UIColor *color=(j==0)?ACCENT():[UIColor colorWithWhite:1 alpha:.86];
         b.tintColor=color;
-        [b setTitleColor:color forState:UIControlStateNormal];
     }
 }
 - (void)updateNowPlayingButton {
     BOOL active=(self.audio.file!=nil);self.miniPlayer.hidden=!active;self.miniPlay.hidden=!active;self.miniArtwork.hidden=!active;self.miniTitleLabel.hidden=!active;self.miniArtistLabel.hidden=!active;
     if(self.audio.url){ NSString*t=self.audio.url.lastPathComponent.stringByDeletingPathExtension;
         [self.miniPlayer setTitle:@"" forState:UIControlStateNormal]; self.miniTitleLabel.text=t; self.miniArtistLabel.text=MelodiaArtist(self.audio.url); self.miniArtwork.image=MelodiaArtwork(self.audio.url)?:MelodiaPlaceholder();
-        self.miniPlayer.accessibilityLabel=[NSString stringWithFormat:@"Now playing: %@, %@",t,self.miniArtistLabel.text];
         [self.miniPlay setImage:[UIImage systemImageNamed:(self.audio.playing?@"pause.fill":@"play.fill")] forState:UIControlStateNormal];
-        self.miniPlay.accessibilityLabel=self.audio.playing?@"Pause":@"Play";
     }
-    [self.view setNeedsLayout];
 }
 - (void)toggleMiniPlayback { if(self.audio.file){[self.audio playPause];[self updateNowPlayingButton];} }
 - (void)dockTapped:(UIButton*)b { switch(b.tag-500){case 0:self.searchBar.hidden=YES;self.searchBar.text=@"";[self filterTracks];break;
@@ -1043,12 +1013,9 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     self.coverView=[UIImageView new]; self.coverView.image=MelodiaArtwork(self.trackURL)?:MelodiaPlaceholder();
     self.coverView.contentMode=UIViewContentModeScaleAspectFill; self.coverView.clipsToBounds=YES;
     self.coverView.layer.cornerRadius=16; self.coverView.translatesAutoresizingMaskIntoConstraints=NO; [content addSubview:self.coverView];
-    self.titleLabel=Label(self.trackURL.lastPathComponent.stringByDeletingPathExtension,24,UIFontWeightBold);
-    ScaleLabel(self.titleLabel,UIFontTextStyleTitle2);
+    self.titleLabel=Label(self.trackURL.lastPathComponent.stringByDeletingPathExtension,21,UIFontWeightBold);
     self.titleLabel.numberOfLines=2; self.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail; [content addSubview:self.titleLabel];
-    self.artistLabel=Label(MelodiaArtist(self.trackURL),17,UIFontWeightMedium);
-    ScaleLabel(self.artistLabel,UIFontTextStyleBody);
-    self.artistLabel.textColor=[UIColor colorWithWhite:.85 alpha:1]; [content addSubview:self.artistLabel];
+    self.artistLabel=Label(MelodiaArtist(self.trackURL),16,UIFontWeightMedium); self.artistLabel.textColor=[UIColor colorWithWhite:.80 alpha:1]; [content addSubview:self.artistLabel];
     self.favoriteButton=[UIButton buttonWithType:UIButtonTypeSystem]; self.favoriteButton.translatesAutoresizingMaskIntoConstraints=NO;
     [self.favoriteButton addTarget:self action:@selector(toggleFavorite) forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:self.favoriteButton]; [self refreshFavorite];
@@ -1094,8 +1061,6 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 
     UILabel *hint=Label(@"Changes are previewed live. Save keeps your effects in Melodia. Export creates a new audio file without changing the original.",12.5,UIFontWeightRegular); hint.textColor=SUBTLE(); hint.numberOfLines=0; [content addSubview:hint];
 
-    NSLayoutConstraint *effectsBelowFold=[fileActions.topAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.bottomAnchor constant:34];
-    effectsBelowFold.priority=UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor], [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor], [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor], [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor], [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor], [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor], [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
@@ -1108,7 +1073,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
         [self.artistLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
         [self.artistLabel.trailingAnchor constraintEqualToAnchor:self.titleLabel.trailingAnchor],
         [self.favoriteButton.centerYAnchor constraintEqualToAnchor:self.titleLabel.centerYAnchor],[self.favoriteButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-22],[self.favoriteButton.widthAnchor constraintEqualToConstant:42],[self.favoriteButton.heightAnchor constraintEqualToConstant:42],
-        effectsBelowFold,
+        [fileActions.topAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.bottomAnchor constant:34],
         [fileActions.topAnchor constraintGreaterThanOrEqualToAnchor:transport.bottomAnchor constant:85], [fileActions.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26], [fileActions.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26], [fileActions.heightAnchor constraintEqualToConstant:44],
         [presetsLabel.topAnchor constraintEqualToAnchor:fileActions.bottomAnchor constant:12], [presetsLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
         [presets.topAnchor constraintEqualToAnchor:presetsLabel.bottomAnchor constant:7], [presets.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:52], [presets.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-52], [presets.heightAnchor constraintEqualToConstant:34],
