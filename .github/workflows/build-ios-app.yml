@@ -1,10 +1,10 @@
 
-name: Build Melodia IPA
+name: Build Melodia Reverb 2.0 (refined UI)
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master, 'chatgpt/melodia-ui-refinement' ]
+    branches: [ reverb-2.0-fixed ]
 
 jobs:
   build-ios-app:
@@ -38,6 +38,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Melodia-IPA
+          name: Melodia-Reverb-2.0-Fixed-IPA
           path: Melodia.ipa
           if-no-files-found: error

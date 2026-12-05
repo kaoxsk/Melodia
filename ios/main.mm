@@ -100,20 +100,172 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     return imported;
 }
 
+typedef struct {
+    BOOL enabled, protection;
+    float lowCut, highCut, smoothing;
+} SRAdvancedSettings;
+
+static SRAdvancedSettings SRAdvancedDefaults(void) { return {YES, YES, 180, 6500, .35f}; }
+
 @interface TrackSettings : NSObject
 @property float speed, pitch, reverb, bass;
 @property NSInteger reverbPreset;
 @property BOOL eightDEnabled;
 @property float eightDPeriod;
-@property NSInteger currentReverbPreset;
+@property SRAdvancedSettings advanced;
 @end
 @implementation TrackSettings @end
+
+@interface SRReverbGraph : NSObject
+@property (nonatomic, strong) AVAudioUnitReverb *reverb;
+@property (nonatomic, strong) AVAudioUnitEQ *preFilter, *postFilter;
+@property (nonatomic, strong) AVAudioMixerNode *dry, *wet, *sum;
+@property (nonatomic, strong) AVAudioUnitEffect *limiter;
+@property NSInteger loadedPreset;
+- (instancetype)initWithEngine:(AVAudioEngine*)engine input:(AVAudioUnitEQ*)input format:(AVAudioFormat*)format;
+- (void)apply:(TrackSettings*)settings;
+@end
+
+@implementation SRReverbGraph
+- (instancetype)initWithEngine:(AVAudioEngine*)engine input:(AVAudioUnitEQ*)input format:(AVAudioFormat*)format {
+    if (!(self=[super init])) return nil;
+    self.loadedPreset=-1;
+    self.reverb=[[[AVAudioUnitReverb alloc] init] autorelease];
+    self.preFilter=[[[AVAudioUnitEQ alloc] initWithNumberOfBands:2] autorelease];
+    self.postFilter=[[[AVAudioUnitEQ alloc] initWithNumberOfBands:1] autorelease];
+    self.dry=[[[AVAudioMixerNode alloc] init] autorelease];
+    self.wet=[[[AVAudioMixerNode alloc] init] autorelease];
+    self.sum=[[[AVAudioMixerNode alloc] init] autorelease];
+    AudioComponentDescription limiterDescription={kAudioUnitType_Effect, kAudioUnitSubType_PeakLimiter, kAudioUnitManufacturer_Apple, 0, 0};
+    self.limiter=[[[AVAudioUnitEffect alloc] initWithAudioComponentDescription:limiterDescription] autorelease];
+    self.preFilter.bands[0].filterType=AVAudioUnitEQFilterTypeHighPass;
+    self.preFilter.bands[1].filterType=AVAudioUnitEQFilterTypeLowShelf;
+    self.preFilter.bands[1].frequency=280;
+    self.preFilter.bands[1].bandwidth=1;
+    self.postFilter.bands[0].filterType=AVAudioUnitEQFilterTypeLowPass;
+    for (AVAudioNode *node in @[self.reverb,self.preFilter,self.postFilter,self.dry,self.wet,self.sum,self.limiter]) {
+        [engine attachNode:node];
+    }
+    [engine connect:input toConnectionPoints:@[
+        [[[AVAudioConnectionPoint alloc] initWithNode:self.dry bus:0] autorelease],
+        [[[AVAudioConnectionPoint alloc] initWithNode:self.preFilter bus:0] autorelease]
+    ] fromBus:0 format:format];
+    [engine connect:self.preFilter to:self.reverb format:format];
+    [engine connect:self.reverb to:self.postFilter format:format];
+    [engine connect:self.postFilter to:self.wet format:format];
+    [engine connect:self.dry to:self.sum fromBus:0 toBus:0 format:format];
+    [engine connect:self.wet to:self.sum fromBus:0 toBus:1 format:format];
+    [engine connect:self.sum to:self.limiter format:format];
+    [engine connect:self.limiter to:engine.mainMixerNode format:format];
+    return self;
+}
+- (void)apply:(TrackSettings*)settings {
+    if (self.loadedPreset!=settings.reverbPreset) {
+        [self.reverb loadFactoryPreset:SRReverbPreset(settings.reverbPreset)];
+        self.loadedPreset=settings.reverbPreset;
+    }
+    SRAdvancedSettings tuning=settings.advanced;
+    float wet=MAX(0,MIN(1,settings.reverb/100));
+    self.preFilter.bypass=!tuning.enabled;
+    self.postFilter.bypass=!tuning.enabled;
+    self.preFilter.bands[0].bypass=NO;
+    self.preFilter.bands[0].frequency=tuning.lowCut;
+    self.preFilter.bands[1].bypass=NO;
+    // As the bass boost or wet level rises, send less low-frequency energy into the room.
+    self.preFilter.bands[1].gain=-tuning.smoothing*(3*wet+MAX(0,settings.bass));
+    self.postFilter.bands[0].bypass=NO;
+    self.postFilter.bands[0].frequency=MIN(tuning.highCut,[self.postFilter outputFormatForBus:0].sampleRate*.45);
+    self.reverb.wetDryMix=tuning.enabled?100:settings.reverb;
+    self.dry.outputVolume=tuning.enabled?1-wet:0;
+    self.wet.outputVolume=tuning.enabled?wet:1;
+    BOOL protect=tuning.enabled && tuning.protection && wet>0;
+    self.sum.outputVolume=protect ? powf(10,-2.0f/20.0f) : 1;
+    self.limiter.bypass=!protect;
+}
+- (void)dealloc {
+    [_reverb release]; [_preFilter release]; [_postFilter release];
+    [_dry release]; [_wet release]; [_sum release]; [_limiter release];
+    [super dealloc];
+}
+@end
+
+static BOOL SRReadEQ(AVAudioUnitEQ *eq, AudioUnitFrequencyResponseBin *bins, UInt32 size) {
+    UInt32 length=size;
+    OSStatus status=AudioUnitGetProperty(eq.audioUnit,kAudioUnitProperty_FrequencyResponse,kAudioUnitScope_Global,0,bins,&length);
+    if(status!=noErr){
+        length=size;
+        status=AudioUnitGetProperty(eq.audioUnit,kAudioUnitProperty_FrequencyResponse,kAudioUnitScope_Output,0,bins,&length);
+    }
+    return status==noErr && length>=96*sizeof(AudioUnitFrequencyResponseBin);
+}
+
+@interface SRReverbResponseView : UIView
+@property (nonatomic, assign) SRReverbGraph *graph;
+@property SRAdvancedSettings tuning;
+@property (nonatomic, copy) void (^cutChanged)(BOOL high, float frequency);
+@property BOOL highHandle;
+@end
+
+@implementation SRReverbResponseView
+- (float)frequencyAt:(CGFloat)x {
+    return 30*powf(600,MAX(0,MIN(1,(x-10)/MAX(1,self.bounds.size.width-20))));
+}
+- (CGFloat)xForFrequency:(float)hz {
+    return 10+(self.bounds.size.width-20)*logf(hz/30)/logf(600);
+}
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    [[UIColor colorWithWhite:1 alpha:.07] setFill];
+    [[UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:10] fill];
+    enum { count=96 };
+    AudioUnitFrequencyResponseBin pre[kNumberOfResponseFrequencies]={}, post[kNumberOfResponseFrequencies]={};
+    for(int i=0;i<count;i++) pre[i].mFrequency=post[i].mFrequency=30*pow(600,(double)i/(count-1));
+    pre[count].mFrequency=post[count].mFrequency=-1;
+    BOOL measured=self.tuning.enabled && SRReadEQ(self.graph.preFilter,pre,sizeof(pre)) &&
+        SRReadEQ(self.graph.postFilter,post,sizeof(post));
+    UIBezierPath *path=[UIBezierPath bezierPath];
+    for(int i=0;i<count;i++){
+        double hz=30*pow(600,(double)i/(count-1)), db=0;
+        if(measured) db=20*log10(MAX(.001,pre[i].mMagnitude*post[i].mMagnitude));
+        else if(self.tuning.enabled){
+            double shelf=self.graph.preFilter.bands[1].gain/(1+pow(hz/280,2));
+            double high=self.graph.postFilter.bands[0].frequency;
+            db=shelf-10*log10(1+pow(self.tuning.lowCut/hz,4))-10*log10(1+pow(hz/MAX(1,high),4));
+        }
+        CGPoint point=CGPointMake([self xForFrequency:hz],12+MIN(36,MAX(-3,-db))*(self.bounds.size.height-37)/36);
+        if(i==0)[path moveToPoint:point]; else [path addLineToPoint:point];
+    }
+    [ACCENT() setStroke]; path.lineWidth=2; [path stroke];
+    NSString *legend=self.tuning.enabled?(measured?@"Wet EQ response":@"Wet cutoffs · nominal response"):@"Original reverb";
+    [legend drawAtPoint:CGPointMake(10,self.bounds.size.height-20)
+         withAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:11],NSForegroundColorAttributeName:SUBTLE()}];
+    if(self.tuning.enabled){
+        [ACCENT() setFill];
+        for(NSNumber *hz in @[@(self.tuning.lowCut),@(self.tuning.highCut)]){
+            CGFloat x=[self xForFrequency:hz.floatValue];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(x-4,9,8,8)] fill];
+        }
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    CGFloat x=[touches.anyObject locationInView:self].x;
+    self.highHandle=fabs(x-[self xForFrequency:self.tuning.highCut])<fabs(x-[self xForFrequency:self.tuning.lowCut]);
+    [self touchesMoved:touches withEvent:event];
+}
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    (void)event;
+    if(self.tuning.enabled && self.cutChanged) self.cutChanged(self.highHandle,[self frequencyAt:[touches.anyObject locationInView:self].x]);
+}
+- (void)dealloc { [_cutChanged release]; [super dealloc]; }
+@end
 
 @interface AudioController : NSObject
 @property (nonatomic, strong) AVAudioEngine *engine;
 @property (nonatomic, strong) AVAudioPlayerNode *player;
+@property (nonatomic, strong) AVAudioMixerNode *sourceMixer;
 @property (nonatomic, strong) AVAudioUnitTimePitch *timePitch;
-@property (nonatomic, strong) AVAudioUnitReverb *reverb;
+@property (nonatomic, strong) SRReverbGraph *reverbGraph;
+@property (nonatomic, strong) TrackSettings *appliedSettings;
 @property (nonatomic, strong) AVAudioUnitEQ *eq;
 @property (nonatomic, strong) AVAudioFile *file;
 @property (nonatomic, strong) NSURL *url;
@@ -147,12 +299,15 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 - (instancetype)init {
     if((self=[super init])){
         _engine=[AVAudioEngine new]; _player=[AVAudioPlayerNode new];
-        _timePitch=[AVAudioUnitTimePitch new]; _reverb=[AVAudioUnitReverb new]; _eq=[[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
+        _timePitch=[AVAudioUnitTimePitch new]; _eq=[[AVAudioUnitEQ alloc] initWithNumberOfBands:1];
         _currentSpeed=1.0f; _outputVolume=1.0f; _eightDEnabled=NO; _eightDPeriod=7.0f; _currentReverbPreset=0;
         AVAudioUnitEQFilterParameters *b=_eq.bands[0]; b.filterType=AVAudioUnitEQFilterTypeLowShelf; b.frequency=180; b.bandwidth=1; b.bypass=NO;
-        [_reverb loadFactoryPreset:AVAudioUnitReverbPresetLargeHall2];
-        [_engine attachNode:_player]; [_engine attachNode:_timePitch]; [_engine attachNode:_eq]; [_engine attachNode:_reverb];
-        [_engine connect:_player to:_timePitch format:nil]; [_engine connect:_timePitch to:_eq format:nil]; [_engine connect:_eq to:_reverb format:nil]; [_engine connect:_reverb to:_engine.mainMixerNode format:nil]; _engine.mainMixerNode.outputVolume=_outputVolume;
+        _sourceMixer=[AVAudioMixerNode new];
+        [_engine attachNode:_player]; [_engine attachNode:_sourceMixer]; [_engine attachNode:_timePitch]; [_engine attachNode:_eq];
+        [_engine connect:_sourceMixer to:_timePitch format:nil];
+        [_engine connect:_timePitch to:_eq format:nil];
+        _reverbGraph=[[SRReverbGraph alloc] initWithEngine:_engine input:_eq format:nil];
+        _engine.mainMixerNode.outputVolume=_outputVolume;
         AVAudioSession *s=AVAudioSession.sharedInstance;
         [s setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:0 error:nil];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(interruption:) name:AVAudioSessionInterruptionNotification object:s];
@@ -189,7 +344,14 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 }
 - (BOOL)load:(NSURL*)url error:(NSError**)error {
     [self stop]; self.url=url; self.nowPlayingTitle=url.lastPathComponent.stringByDeletingPathExtension;
-    self.file=[[AVAudioFile alloc] initForReading:url error:error]; if(!self.file) return NO;
+    AVAudioFile *file=[[[AVAudioFile alloc] initForReading:url error:error] autorelease];
+    if(!file) return NO;
+    if(![self.file.processingFormat isEqual:file.processingFormat]){
+        [self.engine stop];
+        [self.engine disconnectNodeOutput:self.player];
+        [self.engine connect:self.player to:self.sourceMixer format:file.processingFormat];
+    }
+    self.file=file;
     self.duration=(double)self.file.length/self.file.processingFormat.sampleRate; self.position=0; self.playStartedAt=0;
     [self scheduleFromPosition];
     [self updateNowPlaying]; return YES;
@@ -225,6 +387,7 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     self.wasPlayingBeforeInterruption=NO;
     [self stop];
     self.file=nil;
+    self.appliedSettings=nil;
     self.url=nil;
     self.duration=0;
     [self.engine pause]; [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
@@ -232,8 +395,17 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
     [NSNotificationCenter.defaultCenter postNotificationName:SRAudioStateChangedNotification object:self];
 }
 - (void)apply:(TrackSettings*)s {
-    if(self.playing){ self.position=[self currentTime]; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate; }
-    self.currentSpeed=s.speed; self.timePitch.rate=s.speed; self.timePitch.pitch=s.pitch; self.currentReverbPreset=s.reverbPreset; [self.reverb loadFactoryPreset:SRReverbPreset(s.reverbPreset)]; self.reverb.wetDryMix=s.reverb; self.eq.bands[0].gain=s.bass; [self setEightDEnabled:s.eightDEnabled period:s.eightDPeriod]; [self updateNowPlaying];
+    BOOL speedChanged=self.currentSpeed!=s.speed;
+    if(self.playing && speedChanged){ self.position=[self currentTime]; self.playStartedAt=NSDate.timeIntervalSinceReferenceDate; }
+    self.currentSpeed=s.speed;
+    self.timePitch.rate=s.speed;
+    self.timePitch.pitch=s.pitch;
+    self.currentReverbPreset=s.reverbPreset;
+    self.eq.bands[0].gain=s.bass;
+    self.appliedSettings=s;
+    [self.reverbGraph apply:s];
+    [self setEightDEnabled:s.eightDEnabled period:s.eightDPeriod];
+    if(speedChanged) [self updateNowPlaying];
 }
 - (void)updateEightD:(NSTimer*)timer {
     if(!self.eightDEnabled || !self.player){ if(self.player)self.player.pan=0; return; }
@@ -314,6 +486,10 @@ static BOOL MelodiaCopyTrack(NSURL *source, NSURL *library, NSString *filename) 
 @property (nonatomic, strong) UILabel *artistLabel;
 @property (nonatomic, strong) UIButton *favoriteButton;
 @property (nonatomic, strong) NSTimer *progressTimer;
+@property (nonatomic, strong) SRReverbResponseView *responseView;
+@property (nonatomic, strong) UISwitch *advancedToggle, *peakProtection;
+@property (nonatomic, strong) UIButton *advancedPreset;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber*,UISlider*> *advancedSliders;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber*,UISlider*> *sliders;
 @property (nonatomic, strong) NSMutableSet<NSNumber*> *steppedTags;
 @property BOOL scrubbing;
@@ -881,8 +1057,36 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [self.table reloadData];
 }
 - (NSString*)keyFor:(NSURL*)u{return [@"settings." stringByAppendingString:u.lastPathComponent];}
-- (TrackSettings*)settingsFor:(NSURL*)u { NSDictionary*d=[[NSUserDefaults standardUserDefaults] dictionaryForKey:[self keyFor:u]];TrackSettings*s=[TrackSettings new];s.speed=d?[d[@"speed"] floatValue]:1;s.pitch=d?[d[@"pitch"] floatValue]:0;s.reverb=d?[d[@"reverb"] floatValue]:0;s.bass=d?[d[@"bass"] floatValue]:0;s.reverbPreset=d[@"reverbPreset"]?[d[@"reverbPreset"] integerValue]:0;s.eightDEnabled=d[@"eightD"]?[d[@"eightD"] boolValue]:NO;s.eightDPeriod=d[@"eightDPeriod"]?[d[@"eightDPeriod"] floatValue]:7.0f;return s; }
-- (void)saveSettings:(TrackSettings*)s forURL:(NSURL*)u { [[NSUserDefaults standardUserDefaults] setObject:@{@"speed":@(s.speed),@"pitch":@(s.pitch),@"reverb":@(s.reverb),@"bass":@(s.bass),@"reverbPreset":@(s.reverbPreset),@"eightD":@(s.eightDEnabled),@"eightDPeriod":@(s.eightDPeriod)} forKey:[self keyFor:u]]; }
+- (TrackSettings*)settingsFor:(NSURL*)u {
+    NSDictionary *d=[NSUserDefaults.standardUserDefaults dictionaryForKey:[self keyFor:u]];
+    TrackSettings *s=[[TrackSettings new] autorelease];
+    s.speed=d[@"speed"]?[d[@"speed"] floatValue]:1;
+    s.pitch=[d[@"pitch"] floatValue];
+    s.reverb=[d[@"reverb"] floatValue];
+    s.bass=[d[@"bass"] floatValue];
+    s.reverbPreset=[d[@"reverbPreset"] integerValue];
+    s.eightDEnabled=[d[@"eightD"] boolValue];
+    s.eightDPeriod=d[@"eightDPeriod"]?[d[@"eightDPeriod"] floatValue]:7;
+    SRAdvancedSettings t=SRAdvancedDefaults();
+    NSDictionary *advanced=d[@"advancedReverb"];
+    if ([advanced isKindOfClass:NSDictionary.class]) {
+        t.enabled=advanced[@"enabled"]?[advanced[@"enabled"] boolValue]:t.enabled;
+        t.protection=advanced[@"protection"]?[advanced[@"protection"] boolValue]:t.protection;
+        if (advanced[@"lowCut"]) t.lowCut=MAX(30,MIN(800,[advanced[@"lowCut"] floatValue]));
+        if (advanced[@"highCut"]) t.highCut=MAX(1500,MIN(18000,[advanced[@"highCut"] floatValue]));
+        if (advanced[@"smoothing"]) t.smoothing=MAX(0,MIN(1,[advanced[@"smoothing"] floatValue]));
+    }
+    s.advanced=t;
+    return s;
+}
+- (void)saveSettings:(TrackSettings*)s forURL:(NSURL*)u {
+    SRAdvancedSettings t=s.advanced;
+    NSDictionary *advanced=@{@"enabled":@(t.enabled),@"protection":@(t.protection),
+        @"lowCut":@(t.lowCut),@"highCut":@(t.highCut),@"smoothing":@(t.smoothing)};
+    [NSUserDefaults.standardUserDefaults setObject:@{@"speed":@(s.speed),@"pitch":@(s.pitch),
+        @"reverb":@(s.reverb),@"bass":@(s.bass),@"reverbPreset":@(s.reverbPreset),
+        @"eightD":@(s.eightDEnabled),@"eightDPeriod":@(s.eightDPeriod),@"advancedReverb":advanced} forKey:[self keyFor:u]];
+}
 - (NSUInteger)deleteTracks:(NSArray<NSURL*>*)urls {
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
     NSMutableArray *favorites=[[[defaults stringArrayForKey:@"favorites"] mutableCopy] autorelease];
@@ -1023,6 +1227,8 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     float pitchFactor=powf(2.0f,self.settings.pitch/1200.0f); [self addSliderTo:stack name:@"Pitch" min:.5 max:1.5 value:pitchFactor tag:2];
     [self addSliderTo:stack name:@"Reverb" min:0 max:100 value:self.settings.reverb tag:3];
     [self addSliderTo:stack name:@"Bass" min:-12 max:18 value:self.settings.bass tag:4];
+    [stack setCustomSpacing:28 afterView:stack.arrangedSubviews.lastObject];
+    [stack addArrangedSubview:[self advancedReverbSection]];
 
     UILabel *hint=Label(@"Changes are previewed live. Save keeps your effects in Melodia. Export creates a new audio file without changing the original.",12.5,UIFontWeightRegular); hint.textColor=SUBTLE(); hint.numberOfLines=0; [content addSubview:hint];
 
@@ -1065,8 +1271,8 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 
     [self refreshPlaybackModeButtons];
     BOOL alreadyCurrent=(self.audio.file && [self.audio.url.path isEqualToString:self.trackURL.path]);
-    if(alreadyCurrent){ self.settings.speed=self.audio.currentSpeed; self.settings.pitch=self.audio.timePitch.pitch; self.settings.reverb=self.audio.reverb.wetDryMix; self.settings.bass=self.audio.eq.bands[0].gain; self.settings.reverbPreset=self.audio.currentReverbPreset; self.settings.eightDEnabled=self.audio.eightDEnabled; self.settings.eightDPeriod=self.audio.eightDPeriod; UISlider*s1=self.sliders[@1],*s2=self.sliders[@2],*s3=self.sliders[@3],*s4=self.sliders[@4]; s1.value=self.settings.speed; s2.value=powf(2.0f,self.settings.pitch/1200.0f); s3.value=self.settings.reverb; s4.value=self.settings.bass; [self updateLabel:(UILabel*)[s1.superview viewWithTag:101] tag:1 value:s1.value]; [self updateLabel:(UILabel*)[s2.superview viewWithTag:102] tag:2 value:s2.value]; [self updateLabel:(UILabel*)[s3.superview viewWithTag:103] tag:3 value:s3.value]; [self updateLabel:(UILabel*)[s4.superview viewWithTag:104] tag:4 value:s4.value]; [self refreshEffectMenus]; [self startProgressTimer]; [self audioStateChanged]; [self updateProgress]; }
-    else { NSError *e=nil; if([self.audio load:self.trackURL error:&e]){ [self.audio apply:self.settings]; [self startProgressTimer]; [self updateProgress]; } else [self show:[NSString stringWithFormat:@"Could not open audio: %@",e.localizedDescription]]; }
+    if(alreadyCurrent && self.audio.appliedSettings){ self.settings.speed=self.audio.currentSpeed; self.settings.pitch=self.audio.timePitch.pitch; self.settings.reverb=self.audio.appliedSettings.reverb; self.settings.advanced=self.audio.appliedSettings.advanced; self.settings.bass=self.audio.eq.bands[0].gain; self.settings.reverbPreset=self.audio.currentReverbPreset; self.settings.eightDEnabled=self.audio.eightDEnabled; self.settings.eightDPeriod=self.audio.eightDPeriod; UISlider*s1=self.sliders[@1],*s2=self.sliders[@2],*s3=self.sliders[@3],*s4=self.sliders[@4]; s1.value=self.settings.speed; s2.value=powf(2.0f,self.settings.pitch/1200.0f); s3.value=self.settings.reverb; s4.value=self.settings.bass; [self updateLabel:(UILabel*)[s1.superview viewWithTag:101] tag:1 value:s1.value]; [self updateLabel:(UILabel*)[s2.superview viewWithTag:102] tag:2 value:s2.value]; [self updateLabel:(UILabel*)[s3.superview viewWithTag:103] tag:3 value:s3.value]; [self updateLabel:(UILabel*)[s4.superview viewWithTag:104] tag:4 value:s4.value]; [self refreshEffectMenus]; [self startProgressTimer]; [self audioStateChanged]; [self updateProgress]; }
+    else { NSError *e=nil; if([self.audio load:self.trackURL error:&e]){ [self.audio apply:self.settings]; [self startProgressTimer]; [self refreshAdvancedReverb]; [self updateProgress]; } else [self show:[NSString stringWithFormat:@"Could not open audio: %@",e.localizedDescription]]; }
 }
 - (NSString*)clock:(NSTimeInterval)t { NSInteger total=(NSInteger)MAX(0,round(t)); return [NSString stringWithFormat:@"%ld:%02ld",(long)(total/60),(long)(total%60)]; }
 - (void)startProgressTimer { [self.progressTimer invalidate]; self.progressTimer=[NSTimer scheduledTimerWithTimeInterval:.25 target:self selector:@selector(updateProgress) userInfo:nil repeats:YES]; }
@@ -1118,13 +1324,108 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [NSLayoutConstraint activateConstraints:constraints];
     [stack addArrangedSubview:v]; [self updateLabel:l tag:tag value:value]; if(tag==3)[self refreshEffectMenus];
 }
+- (UIStackView*)advancedReverbSection {
+    UIStackView *stack=[[[UIStackView alloc] init] autorelease];
+    stack.axis=UILayoutConstraintAxisVertical;
+    stack.spacing=10;
+    [stack addArrangedSubview:Label(@"Advanced Reverb",22,UIFontWeightBold)];
+    self.advancedToggle=[[[UISwitch alloc] init] autorelease];
+    self.advancedToggle.accessibilityLabel=@"Advanced Reverb enabled";
+    [self.advancedToggle addTarget:self action:@selector(advancedChanged:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *mode=[[[UIStackView alloc] initWithArrangedSubviews:@[Label(@"Process wet signal",15,UIFontWeightMedium),self.advancedToggle]] autorelease];
+    mode.alignment=UIStackViewAlignmentCenter;
+    [stack addArrangedSubview:mode];
+    self.advancedPreset=Button(@"Reverb preset");
+    self.advancedPreset.showsMenuAsPrimaryAction=YES;
+    [stack addArrangedSubview:self.advancedPreset];
+    self.responseView=[[[SRReverbResponseView alloc] init] autorelease];
+    self.responseView.graph=self.audio.reverbGraph;
+    __block PlayerVC *me=self;
+    self.responseView.cutChanged=^(BOOL high,float hz){
+        UISlider *slider=me.advancedSliders[@(high?3:2)];
+        slider.value=hz;
+        [me advancedChanged:slider];
+    };
+    [self.responseView.heightAnchor constraintEqualToConstant:108].active=YES;
+    [stack addArrangedSubview:self.responseView];
+    self.advancedSliders=[NSMutableDictionary dictionary];
+    NSArray *names=@[@"Reverb intensity",@"Low-cut",@"High-cut",@"Adaptive smoothing"];
+    float low[]={0,30,1500,0}, high[]={100,800,18000,100};
+    for(NSInteger tag=1;tag<=4;tag++){
+        UILabel *value=Label(names[tag-1],14,UIFontWeightMedium);
+        value.tag=10+tag;
+        UISlider *slider=[[[UISlider alloc] init] autorelease];
+        slider.tag=tag; slider.accessibilityLabel=names[tag-1];
+        slider.minimumValue=low[tag-1]; slider.maximumValue=high[tag-1];
+        [slider addTarget:self action:@selector(advancedChanged:) forControlEvents:UIControlEventValueChanged];
+        self.advancedSliders[@(tag)]=slider;
+        UIStackView *row=[[[UIStackView alloc] initWithArrangedSubviews:@[value,slider]] autorelease];
+        row.axis=UILayoutConstraintAxisVertical;
+        [stack addArrangedSubview:row];
+    }
+    self.peakProtection=[[[UISwitch alloc] init] autorelease];
+    self.peakProtection.accessibilityLabel=@"Anti-clipping protection";
+    [self.peakProtection addTarget:self action:@selector(advancedChanged:) forControlEvents:UIControlEventValueChanged];
+    UIStackView *protection=[[[UIStackView alloc] initWithArrangedSubviews:@[Label(@"Anti-clipping protection",15,UIFontWeightMedium),self.peakProtection]] autorelease];
+    protection.alignment=UIStackViewAlignmentCenter;
+    [stack addArrangedSubview:protection];
+    UIButton *reset=Button(@"Reset reverb settings");
+    [reset addTarget:self action:@selector(resetAdvancedReverb) forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:reset];
+    [self refreshEffectMenus];
+    return stack;
+}
+- (void)refreshAdvancedReverb {
+    SRAdvancedSettings t=self.settings.advanced;
+    self.advancedToggle.on=t.enabled;
+    self.peakProtection.on=t.protection;
+    self.peakProtection.enabled=t.enabled;
+    self.responseView.tuning=t;
+    [self.responseView setNeedsDisplay];
+    float values[]={self.settings.reverb,t.lowCut,t.highCut,t.smoothing*100};
+    NSArray *labels=@[@"Reverb intensity",@"Low-cut",@"High-cut",@"Adaptive smoothing"];
+    for(NSInteger tag=1;tag<=4;tag++){
+        UISlider *slider=self.advancedSliders[@(tag)];
+        slider.value=values[tag-1]; slider.enabled=tag==1 || t.enabled; slider.minimumTrackTintColor=ACCENT();
+        UILabel *label=(UILabel*)[slider.superview viewWithTag:10+tag];
+        label.text=[NSString stringWithFormat:@"%@  %.0f%@",labels[tag-1],values[tag-1],(tag==2||tag==3)?@" Hz":@"%"];
+    }
+}
+- (void)advancedChanged:(UIControl*)sender {
+    SRAdvancedSettings t=self.settings.advanced;
+    if(sender==self.advancedToggle) t.enabled=self.advancedToggle.on;
+    else if(sender==self.peakProtection) t.protection=self.peakProtection.on;
+    else {
+        UISlider *slider=(UISlider*)sender;
+        if(slider.tag==1){
+            self.settings.reverb=slider.value;
+            UISlider *classic=self.sliders[@3]; classic.value=slider.value;
+            [self updateLabel:(UILabel*)[classic.superview viewWithTag:103] tag:3 value:classic.value];
+        }
+        if(slider.tag==2)t.lowCut=slider.value;
+        if(slider.tag==3)t.highCut=slider.value;
+        if(slider.tag==4)t.smoothing=slider.value/100;
+    }
+    self.settings.advanced=t;
+    [self.audio apply:self.settings];
+    [self refreshAdvancedReverb];
+}
+- (void)resetAdvancedReverb {
+    self.settings.advanced=SRAdvancedDefaults();
+    [self.audio apply:self.settings];
+    [self refreshAdvancedReverb];
+}
+
 - (void)refreshEffectMenus {
     if(self.reverbTypeButton){
         [self.reverbTypeButton setTitle:SRReverbName(self.settings.reverbPreset) forState:UIControlStateNormal];
         NSMutableArray *items=[NSMutableArray array];
         __block PlayerVC *me=self;
-        for(NSInteger i=0;i<=12;i++){ NSInteger idx=i; UIAction *a=[UIAction actionWithTitle:SRReverbName(i) image:nil identifier:nil handler:^(__kindof UIAction *action){ me.settings.reverbPreset=idx; [me.reverbTypeButton setTitle:SRReverbName(idx) forState:UIControlStateNormal]; [me.audio apply:me.settings]; }]; if(i==self.settings.reverbPreset)a.state=UIMenuElementStateOn; [items addObject:a]; }
+        for(NSInteger i=0;i<=12;i++){ NSInteger idx=i; UIAction *a=[UIAction actionWithTitle:SRReverbName(i) image:nil identifier:nil handler:^(__kindof UIAction *action){ me.settings.reverbPreset=idx; [me.audio apply:me.settings]; [me refreshEffectMenus]; }]; if(i==self.settings.reverbPreset)a.state=UIMenuElementStateOn; [items addObject:a]; }
         self.reverbTypeButton.menu=[UIMenu menuWithTitle:@"Reverb type" children:items];
+        self.advancedPreset.menu=self.reverbTypeButton.menu;
+        [self.advancedPreset setTitle:SRReverbName(self.settings.reverbPreset) forState:UIControlStateNormal];
+        [self refreshAdvancedReverb];
     }
     if(self.eightDButton){
         NSString *title=@"8D: Off"; if(self.settings.eightDEnabled){ if(self.settings.eightDPeriod>=10)title=@"8D: Slow"; else if(self.settings.eightDPeriod<=5)title=@"8D: Fast"; else title=@"8D: Medium"; }
@@ -1156,7 +1457,7 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 }
 - (void)toggleMode:(UIButton*)b { NSInteger tag=b.tag-200; NSNumber*n=@(tag); if([self.steppedTags containsObject:n]){[self.steppedTags removeObject:n];[b setTitle:@"Smooth" forState:UIControlStateNormal];} else {[self.steppedTags addObject:n];[b setTitle:@"Step" forState:UIControlStateNormal]; UISlider*s=self.sliders[n];s.value=[self snap:s.value tag:tag];[self slider:s];} }
 - (void)updateLabel:(UILabel*)l tag:(NSInteger)tag value:(float)v { if(tag==1)l.text=[NSString stringWithFormat:@"Speed  %.2fx",v]; if(tag==2)l.text=[NSString stringWithFormat:@"Pitch  %.2fx",v]; if(tag==3)l.text=[NSString stringWithFormat:@"Reverb  %.0f%%",v]; if(tag==4)l.text=[NSString stringWithFormat:@"Bass  %+.1f dB",v]; }
-- (void)slider:(UISlider*)x { if([self.steppedTags containsObject:@(x.tag)]) x.value=[self snap:x.value tag:x.tag]; if(x.tag==1)self.settings.speed=x.value; if(x.tag==2)self.settings.pitch=1200.0f*log2f(MAX(.01f,x.value)); if(x.tag==3)self.settings.reverb=x.value; if(x.tag==4)self.settings.bass=x.value; [self updateLabel:(UILabel*)[x.superview viewWithTag:100+x.tag] tag:x.tag value:x.value]; [self.audio apply:self.settings]; }
+- (void)slider:(UISlider*)x { if([self.steppedTags containsObject:@(x.tag)]) x.value=[self snap:x.value tag:x.tag]; if(x.tag==1)self.settings.speed=x.value; if(x.tag==2)self.settings.pitch=1200.0f*log2f(MAX(.01f,x.value)); if(x.tag==3)self.settings.reverb=x.value; if(x.tag==4)self.settings.bass=x.value; [self updateLabel:(UILabel*)[x.superview viewWithTag:100+x.tag] tag:x.tag value:x.value]; [self.audio apply:self.settings]; [self refreshAdvancedReverb]; }
 - (void)volumeChanged:(UISlider*)s { self.audio.outputVolume=s.value; self.audio.engine.mainMixerNode.outputVolume=s.value; }
 - (void)refreshPlaybackModeButtons { self.shuffleButton.tintColor=self.library.shuffleEnabled?ACCENT():UIColor.whiteColor; [self.repeatButton setImage:[UIImage systemImageNamed:(self.library.repeatMode==2?@"repeat.1":@"repeat")] forState:UIControlStateNormal]; self.repeatButton.tintColor=(self.library.repeatMode==0?UIColor.whiteColor:ACCENT()); }
 - (void)toggleShuffle { self.library.shuffleEnabled=!self.library.shuffleEnabled; [NSUserDefaults.standardUserDefaults setBool:self.library.shuffleEnabled forKey:@"playback.shuffle"]; [self refreshPlaybackModeButtons]; }
@@ -1167,27 +1468,45 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
 - (NSInteger)currentTrackIndex { NSUInteger i=[self.library.tracks indexOfObject:self.trackURL]; return i==NSNotFound?0:(NSInteger)i; }
 - (void)previousTrack { [self.library playTrackAtIndex:[self.library previousIndexFrom:[self currentTrackIndex]]]; }
 - (void)nextTrack { [self.library playTrackAtIndex:[self.library nextIndexFrom:[self currentTrackIndex]]]; }
-- (NSURL*)renderExport:(NSError**)outError {
-    AVAudioFile *input=[[AVAudioFile alloc] initForReading:self.trackURL error:outError]; if(!input)return nil;
-    AVAudioEngine *engine=[AVAudioEngine new]; AVAudioPlayerNode *player=[AVAudioPlayerNode new]; AVAudioUnitTimePitch *tp=[AVAudioUnitTimePitch new]; AVAudioUnitEQ *eq=[[AVAudioUnitEQ alloc] initWithNumberOfBands:1]; AVAudioUnitReverb *rev=[AVAudioUnitReverb new];
-    AVAudioUnitEQFilterParameters *band=eq.bands[0]; band.filterType=AVAudioUnitEQFilterTypeLowShelf; band.frequency=180; band.bandwidth=1; band.bypass=NO; band.gain=self.settings.bass; tp.rate=self.settings.speed; tp.pitch=self.settings.pitch; [rev loadFactoryPreset:SRReverbPreset(self.settings.reverbPreset)]; rev.wetDryMix=self.settings.reverb;
-    [engine attachNode:player]; [engine attachNode:tp]; [engine attachNode:eq]; [engine attachNode:rev];
+- (NSURL*)renderExportForURL:(NSURL*)trackURL settings:(TrackSettings*)settings error:(NSError**)outError {
+    AVAudioFile *input=[[[AVAudioFile alloc] initForReading:trackURL error:outError] autorelease]; if(!input)return nil;
+    AVAudioEngine *engine=[[[AVAudioEngine alloc] init] autorelease];
+    AVAudioPlayerNode *player=[[[AVAudioPlayerNode alloc] init] autorelease];
+    AVAudioMixerNode *sourceMixer=[[[AVAudioMixerNode alloc] init] autorelease];
+    AVAudioUnitTimePitch *tp=[[[AVAudioUnitTimePitch alloc] init] autorelease];
+    AVAudioUnitEQ *eq=[[[AVAudioUnitEQ alloc] initWithNumberOfBands:1] autorelease];
+    AVAudioUnitEQFilterParameters *band=eq.bands[0];
+    band.filterType=AVAudioUnitEQFilterTypeLowShelf; band.frequency=180; band.bandwidth=1;
+    band.bypass=NO; band.gain=settings.bass; tp.rate=settings.speed; tp.pitch=settings.pitch;
+    [engine attachNode:player]; [engine attachNode:sourceMixer]; [engine attachNode:tp]; [engine attachNode:eq];
     AVAudioFormat *sourceFormat=input.processingFormat;
-    AVAudioFormat *renderFormat=[[AVAudioFormat alloc] initStandardFormatWithSampleRate:sourceFormat.sampleRate channels:sourceFormat.channelCount];
-    [engine connect:player to:tp format:sourceFormat]; [engine connect:tp to:eq format:nil]; [engine connect:eq to:rev format:nil]; [engine connect:rev to:engine.mainMixerNode format:renderFormat];
+    AVAudioFormat *renderFormat=[[[AVAudioFormat alloc] initStandardFormatWithSampleRate:sourceFormat.sampleRate channels:2] autorelease];
+    [engine connect:player to:sourceMixer format:sourceFormat];
+    [engine connect:sourceMixer to:tp format:renderFormat];
+    [engine connect:tp to:eq format:renderFormat];
+    SRReverbGraph *graph=[[[SRReverbGraph alloc] initWithEngine:engine input:eq format:renderFormat] autorelease];
+    [graph apply:settings];
     NSError *err=nil; if(![engine enableManualRenderingMode:AVAudioEngineManualRenderingModeOffline format:renderFormat maximumFrameCount:4096 error:&err]){if(outError)*outError=err;return nil;}
-    NSString *base=self.trackURL.lastPathComponent.stringByDeletingPathExtension; NSString *name=[NSString stringWithFormat:@"%@ S&R.wav",base]; NSURL *out=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]]; [[NSFileManager defaultManager] removeItemAtURL:out error:nil];
+    NSString *directory=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    if(![[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&err]){
+        if(outError)*outError=err; return nil;
+    }
+    NSString *base=trackURL.lastPathComponent.stringByDeletingPathExtension; NSString *name=[NSString stringWithFormat:@"%@ S&R.wav",base]; NSURL *out=[NSURL fileURLWithPath:[directory stringByAppendingPathComponent:name]]; [[NSFileManager defaultManager] removeItemAtURL:out error:nil];
     NSDictionary *wavSettings=@{AVFormatIDKey:@(kAudioFormatLinearPCM), AVSampleRateKey:@(renderFormat.sampleRate), AVNumberOfChannelsKey:@(renderFormat.channelCount), AVLinearPCMBitDepthKey:@16, AVLinearPCMIsFloatKey:@NO, AVLinearPCMIsBigEndianKey:@NO, AVLinearPCMIsNonInterleaved:@NO};
     AVAudioFile *output=[[AVAudioFile alloc] initForWriting:out settings:wavSettings error:&err]; if(!output){if(outError)*outError=err;return nil;}
     [player scheduleFile:input atTime:nil completionHandler:nil]; if(![engine startAndReturnError:&err]){if(outError)*outError=err;return nil;} [player play];
     AVAudioPCMBuffer *buffer=[[AVAudioPCMBuffer alloc] initWithPCMFormat:engine.manualRenderingFormat frameCapacity:engine.manualRenderingMaximumFrameCount];
-    NSTimeInterval sourceSeconds=(double)input.length/sourceFormat.sampleRate; NSTimeInterval renderedSeconds=sourceSeconds/MAX(.1f,self.settings.speed)+2.0; AVAudioFramePosition target=(AVAudioFramePosition)ceil(renderedSeconds*renderFormat.sampleRate);
+    NSTimeInterval sourceSeconds=(double)input.length/sourceFormat.sampleRate; NSTimeInterval renderedSeconds=sourceSeconds/MAX(.1f,settings.speed)+(settings.reverb>0?(settings.reverbPreset==9?7.0:4.0):0.25); AVAudioFramePosition target=(AVAudioFramePosition)ceil(renderedSeconds*renderFormat.sampleRate);
     AVAudioFramePosition written=0; NSInteger noProgress=0;
     while(engine.manualRenderingSampleTime<target){
-        AVAudioFrameCount frames=(AVAudioFrameCount)MIN((AVAudioFramePosition)buffer.frameCapacity,target-engine.manualRenderingSampleTime);
+        AVAudioFrameCount slice=settings.eightDEnabled?512:buffer.frameCapacity;
+        AVAudioFrameCount frames=(AVAudioFrameCount)MIN((AVAudioFramePosition)slice,target-engine.manualRenderingSampleTime);
+        if(settings.eightDEnabled){
+            double seconds=(double)written/renderFormat.sampleRate;
+            player.pan=sinf((float)(seconds/MAX(2.0f,settings.eightDPeriod)*2.0*M_PI))*.92f;
+        }
         AVAudioEngineManualRenderingStatus st=[engine renderOffline:frames toBuffer:buffer error:&err];
         if(st==AVAudioEngineManualRenderingStatusSuccess){ if(buffer.frameLength>0){
-            if(self.settings.eightDEnabled && buffer.format.channelCount>=2 && buffer.floatChannelData){ float * const *ch=buffer.floatChannelData; double sr=buffer.format.sampleRate; for(AVAudioFrameCount f=0;f<buffer.frameLength;f++){ double t=(double)(written+f)/sr; float pan=sinf((float)(t/MAX(2.0f,self.settings.eightDPeriod)*2.0*M_PI))*.92f; float lg=pan>0?(1.0f-pan*.86f):1.0f; float rg=pan<0?(1.0f+pan*.86f):1.0f; ch[0][f]*=lg; ch[1][f]*=rg; } }
             if(![output writeFromBuffer:buffer error:&err])break; written+=buffer.frameLength; noProgress=0; } else if(++noProgress>256) break; }
         else if(st==AVAudioEngineManualRenderingStatusCannotDoInCurrentContext || st==AVAudioEngineManualRenderingStatusInsufficientDataFromInputNode){ if(++noProgress>256) break; continue; }
         else { if(!err)err=[NSError errorWithDomain:@"SRAudioExport" code:1 userInfo:@{NSLocalizedDescriptionKey:@"The audio engine could not render the export."}]; break; }
@@ -1195,13 +1514,19 @@ static UIButton *Button(NSString *title){ UIButton*b=[UIButton buttonWithType:UI
     [player stop]; [engine stop];
     [output release]; output=nil;
     if(err){ [[NSFileManager defaultManager] removeItemAtURL:out error:nil]; if(outError)*outError=err; return nil; }
-    if(written<renderFormat.sampleRate*.25){ [[NSFileManager defaultManager] removeItemAtURL:out error:nil]; if(outError)*outError=[NSError errorWithDomain:@"SRAudioExport" code:2 userInfo:@{NSLocalizedDescriptionKey:@"The rendered file contained no usable audio."}]; return nil; }
+    if(written<target || written==0){ [[NSFileManager defaultManager] removeItemAtURL:out error:nil]; if(outError)*outError=[NSError errorWithDomain:@"SRAudioExport" code:2 userInfo:@{NSLocalizedDescriptionKey:@"The audio engine stopped before the export completed."}]; return nil; }
     AVAudioFile *check=[[AVAudioFile alloc] initForReading:out error:&err]; if(!check || check.length<=0){ [[NSFileManager defaultManager] removeItemAtURL:out error:nil]; if(outError)*outError=err?:[NSError errorWithDomain:@"SRAudioExport" code:3 userInfo:@{NSLocalizedDescriptionKey:@"The exported WAV could not be reopened."}]; return nil; }
     return out;
 }
 - (void)exportAudio {
     self.exportButton.enabled=NO; [self.exportButton setTitle:@"Rendering…" forState:UIControlStateNormal]; __block PlayerVC *me=self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ NSError*e=nil; NSURL*out=[me renderExport:&e]; dispatch_async(dispatch_get_main_queue(), ^{ me.exportButton.enabled=YES; [me.exportButton setTitle:@"Export" forState:UIControlStateNormal]; if(!out){[me show:[NSString stringWithFormat:@"Export failed: %@",e.localizedDescription?:@"Unknown error"]];return;} UIActivityViewController*a=[[UIActivityViewController alloc] initWithActivityItems:@[out] applicationActivities:nil]; if(a.popoverPresentationController)a.popoverPresentationController.sourceView=me.exportButton; [me presentViewController:a animated:YES completion:nil]; }); });
+    NSURL *url=self.trackURL;
+    TrackSettings *snapshot=[[TrackSettings new] autorelease];
+    snapshot.speed=self.settings.speed; snapshot.pitch=self.settings.pitch;
+    snapshot.bass=self.settings.bass; snapshot.reverb=self.settings.reverb;
+    snapshot.reverbPreset=self.settings.reverbPreset; snapshot.advanced=self.settings.advanced;
+    snapshot.eightDEnabled=self.settings.eightDEnabled; snapshot.eightDPeriod=self.settings.eightDPeriod;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ NSError*e=nil; NSURL*out=[me renderExportForURL:url settings:snapshot error:&e]; dispatch_async(dispatch_get_main_queue(), ^{ me.exportButton.enabled=YES; [me.exportButton setTitle:@"Export" forState:UIControlStateNormal]; if(!out){[me show:[NSString stringWithFormat:@"Export failed: %@",e.localizedDescription?:@"Unknown error"]];return;} UIActivityViewController*a=[[UIActivityViewController alloc] initWithActivityItems:@[out] applicationActivities:nil]; if(a.popoverPresentationController)a.popoverPresentationController.sourceView=me.exportButton; [me presentViewController:a animated:YES completion:nil]; }); });
 }
 - (void)show:(NSString*)m { UIAlertController*a=[UIAlertController alertControllerWithTitle:@"Melodia" message:m preferredStyle:UIAlertControllerStyleAlert];[a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];[self presentViewController:a animated:YES completion:nil]; }
 - (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; if(self.isMovingFromParentViewController){[self.progressTimer invalidate];self.progressTimer=nil;} }
