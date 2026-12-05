@@ -4,7 +4,7 @@ name: Build and verify Melodia
 on:
   workflow_dispatch:
   push:
-    branches: [ main, reverb-2.0-fixed, codex/melodia-reverb-integration ]
+    branches: [ main, reverb-2.0-fixed ]
 
 permissions:
   contents: read
