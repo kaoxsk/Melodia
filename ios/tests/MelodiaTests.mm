@@ -52,7 +52,8 @@ typedef struct {
     buffer.frameLength = 48000;
     for (AVAudioChannelCount channel = 0; channel < channels; channel++) {
         float *samples = buffer.floatChannelData[channel];
-        for (AVAudioFrameCount frame = 0; frame < 36000; frame++) {
+        for (AVAudioFrameCount frame = 0; frame < buffer.frameLength; frame++) {
+            if (frame >= 36000) { samples[frame] = 0; continue; }
             double t = frame / 48000.0;
             double envelope = fmin(1.0, fmin(frame, 35999 - frame) / 480.0);
             samples[frame] = envelope * (0.63 * sin(2 * M_PI * 82 * t) + 0.21 * sin(2 * M_PI * 910 * t)

@@ -19,6 +19,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
     dependencies:
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: CoreGraphics.framework
       - sdk: MediaPlayer.framework
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework
@@ -34,6 +37,10 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
     dependencies:
       - target: MelodiaSimulator
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: AVFoundation.framework
 schemes:
   MelodiaSimulator:
     build:
