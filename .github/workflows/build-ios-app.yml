@@ -1,11 +1,13 @@
 
-name: Build Melodia IPA
+name: Build and verify Melodia
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master, 'chatgpt/melodia-ui-refinement' ]
+    branches: [ main, reverb-2.0-fixed, codex/melodia-reverb-integration ]
 
+permissions:
+  contents: read
 jobs:
   build-ios-app:
     runs-on: macos-latest
@@ -34,10 +36,35 @@ jobs:
           test -n "$APP_PATH"
           rm -rf Payload && mkdir Payload
           cp -R "$APP_PATH" "Payload/Melodia.app"
+          test "$(xcrun lipo -archs Payload/Melodia.app/sr_ios)" = arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' Payload/Melodia.app/Info.plist)" = com.kaoxsk.sr2
           zip -qry 'Melodia.ipa' Payload
+          unzip -tq Melodia.ipa
 
       - uses: actions/upload-artifact@v4
         with:
           name: Melodia-IPA
           path: Melodia.ipa
           if-no-files-found: error
+
+  simulator:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test exports, legacy settings and player layout
+        run: |
+          set -euo pipefail
+          brew list --versions xcodegen || brew install xcodegen
+          cd ios/tests
+          xcodegen generate
+          simulator=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          phones = [device["udid"] for runtime in sorted(devices, reverse=True) if ".iOS-" in runtime
+                    for device in devices[runtime] if device["name"].startswith("iPhone")]
+          if not phones:
+              sys.exit("No iPhone simulator available")
+          print(phones[0])
+          ')
+          xcodebuild -scheme MelodiaSimulator -destination "id=$simulator" -parallel-testing-enabled NO test

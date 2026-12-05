@@ -1,0 +1,43 @@
+name: MelodiaSimulator
+options:
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    CLANG_ENABLE_OBJC_ARC: NO
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  MelodiaSimulator:
+    type: application
+    platform: iOS
+    sources: [../main.mm, ../MelodiaIcon.png]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaoxsk.sr2
+        CLANG_ENABLE_OBJC_ARC: NO
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    dependencies:
+      - sdk: MediaPlayer.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: QuartzCore.framework
+  MelodiaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [MelodiaTests.mm]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaoxsk.sr2.tests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: MelodiaSimulator
+schemes:
+  MelodiaSimulator:
+    build:
+      targets:
+        MelodiaSimulator: all
+    test:
+      targets: [MelodiaTests]
